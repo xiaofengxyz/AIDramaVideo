@@ -107,7 +107,7 @@ export const TaskQueueMonitor: React.FC = () => {
             />
           </div>
           <div className="field">
-            <label>Tailscale 内网地址或 HTTPS 隧道（严禁裸公网 HTTP）</label>
+            <label>Tailscale 内网地址或已加入服务端白名单的 HTTPS 隧道</label>
             <input
               value={nodeUrl}
               onChange={(e) => setNodeUrl(e.target.value)}

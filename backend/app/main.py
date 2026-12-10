@@ -4,15 +4,16 @@ from contextlib import asynccontextmanager
 import logging
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 
 from app.api import actors, nodes, projects, tasks, toonflow
 from app.config import settings
 from app.database import init_db
 from app.queue.cluster_pool import cluster_pool
 from app.queue.gpu_queue import gpu_queue
+from app.security import ALLOWED_IMAGE_EXTENSIONS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,12 +59,30 @@ app.include_router(tasks.router)
 app.include_router(toonflow.router)
 app.include_router(nodes.router)
 
-# 挂载本地静态产物与资产预览目录（仅限沙箱 data_dir 内部）
-app.mount(
-    "/media",
-    StaticFiles(directory=str(settings.data_dir.resolve())),
-    name="media",
-)
+PREVIEW_EXTENSIONS = ALLOWED_IMAGE_EXTENSIONS | {".mp4", ".webm", ".mov", ".wav", ".mp3", ".flac"}
+
+
+@app.api_route("/media/{media_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+def media_preview(media_path: str) -> FileResponse:
+  """按相对于数据目录的媒体路径返回预览文件，保留播放器的 Range 请求支持。"""
+  # Windows 的驱动器、备用数据流和反斜线都不是预览 URL 的组成部分。
+  parts = media_path.split("/")
+  if any(part in {"", ".", ".."} or ":" in part or "\\" in part or "\x00" in part for part in parts):
+    raise HTTPException(404)
+  requested = settings.data_dir.joinpath(*parts)
+  if requested.suffix.lower() not in PREVIEW_EXTENSIONS:
+    raise HTTPException(404)
+  try:
+    target = requested.resolve(strict=True)
+    # 同时检查请求路径和实际目标，防止链接跨出其所属媒体目录。
+    for directory in (settings.asset_dir, settings.output_dir):
+      if requested.is_relative_to(directory) and target.is_relative_to(directory.resolve()):
+        if target.suffix.lower() in PREVIEW_EXTENSIONS and target.is_file():
+          return FileResponse(target, headers={"X-Content-Type-Options": "nosniff"})
+  except (OSError, RuntimeError, ValueError):
+    # 缺失文件、无效路径或链接循环统一按不存在处理。
+    pass
+  raise HTTPException(404)
 
 
 @app.get("/api/health", tags=["System"])

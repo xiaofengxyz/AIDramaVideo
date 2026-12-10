@@ -6,14 +6,14 @@
 
 ## 一、现状盘点：现在能直接用吗？
 
-**可以直接启动使用！** 具体就绪度分为两层：
+先按 [README 部署指南](README.md) 安装后端虚拟环境与前端依赖，再根据需要启用渲染引擎。
 
 | 能力模块 | 当前状态 | 说明 |
 | :--- | :--- | :--- |
-| **前端导演工作台 + 后端串行队列** | ✅ 开箱即用 | 执行 `.\start_studio.ps1` 即可打开 `http://localhost:5173`。 |
+| **前端导演工作台 + 后端队列** | 需要 Python 和 Node 依赖 | 执行 `.\start_studio.ps1` 后手动打开 `http://localhost:5173`。 |
 | **全局跨剧演员库 + 换装改名覆写** | ✅ 开箱即用 | 已内置演示艺人（林溪/陆沉），支持上传定妆照、LoRA、`.vrm`/`.fbx`。 |
-| **分支 A：Blender 4.5 无头渲染** | ✅ 真机已跑通 | 本机已安装 Blender 4.5.17 LTS，1080×1920 直出并跳过超分。 |
-| **红果商业母带合成（FFmpeg）** | ✅ 真机已跑通 | 去废帧、25% 安全区思源黑体字幕、Audio Ducking、AI 合规水印、H.264/AAC 48kHz。 |
+| **分支 A：Blender 4.5 无头渲染** | 需要 Blender 4.5 | 支持 1080×1920 直出。 |
+| **商业母带合成（FFmpeg）** | 需要含 libass、libx264 的 FFmpeg | 支持字幕、混音、水印和 H.264/AAC 封装。 |
 | **Toonflow 无限画布双向桥接** | ✅ 已对接 | 支持一键导入 Toonflow `画布.json` 并自动匹配演员与渲染路由。 |
 | **分支 B：ComfyUI 480P 生视频 + 超分** | ⚙️ 需启动本地 ComfyUI | 后端调用代码与 3 套 JSON 工作流已写好，需本机启动 ComfyUI (`127.0.0.1:8188`) 并放好模型。 |
 | **上游小说自动拆剧本（Toonflow）** | ⚙️ 需配置 LLM Key | 源码已克隆在 `third_party/Toonflow-app`，启动后填入 DeepSeek/Qwen/OpenAI Key 即可拆小说。 |
@@ -33,8 +33,8 @@ flowchart LR
     Engine -->|"分支A Blender 1080P\n分支B ComfyUI 480P→超分1080P\nFFmpeg 安全区字幕/混音/水印"| Master["红果短剧 1080x1920 30fps 成片"]
 ```
 
-- **源码位置**：`d:\workplace\AIDdramaVideo\third_party\Toonflow-app`
-- **桥接代码**：[toonflow_bridge.py](file:///d:/workplace/AIDdramaVideo/backend/app/integrations/toonflow_bridge.py)
+- **源码位置**：[third_party/Toonflow-app](third_party/Toonflow-app)
+- **桥接代码**：[toonflow_bridge.py](backend/app/integrations/toonflow_bridge.py)
 - **为什么这样嵌入？**
   1. `Toonflow-app` 使用 **Bun + Vue 3**，原生强项是可视化无限画布、多智能体剧本拆解和 3D 白模预演；
   2. 本系统使用 **Python + FastAPI + SQLite WAL**，原生强项是操控 Blender 4.5、ComfyUI `/free` 显存守护、8GB 单卡串行队列和 FFmpeg 商业封装；
@@ -45,13 +45,12 @@ flowchart LR
 ## 三、从一本小说到短剧剧集：完整 6 步实操流程
 
 ### 第 1 步：启动本系统导演工作台
-打开 Windows PowerShell：
+在仓库根目录打开 Windows PowerShell：
 ```powershell
-cd d:\workplace\AIDdramaVideo
 .\start_studio.ps1
 ```
 等待两个窗口启动完成，浏览器打开 **`http://localhost:5173`**。
-> 首次运行已自动初始化演示数据：演员「林溪」「陆沉」、短剧《豪门逆袭：三年之期》及样例画布 `backend/data/demo_toonflow_canvas.json`。
+> 启动脚本调用 `backend/scripts/seed_demo.py`。种子步骤成功后可看到演员「林溪」「陆沉」和样例画布 `backend/data/demo_toonflow_canvas.json`。
 
 ---
 
@@ -74,7 +73,7 @@ cd d:\workplace\AIDdramaVideo
     - 每个镜头的画面描述、景别、台词与建议时长；
     - 在无限画布中连线排好镜头顺序，保存工作区下的 `画布1.json`。
 - **方式 B（马上体验，无需先装 Bun）**：
-  - 直接使用我们已生成的标准样例文件：`d:\workplace\AIDdramaVideo\backend\data\demo_toonflow_canvas.json`，先跑通全流程！
+  - 导入[样例画布](backend/data/demo_toonflow_canvas.json)即可体验拆镜。
 
 ---
 
@@ -95,9 +94,9 @@ cd d:\workplace\AIDdramaVideo
 ---
 
 ### 第 5 步：8GB 单卡串行渲染 + 防废片单镜头重抽
-1. **整集排队渲染**：点击 **「整集串行渲染」**，系统将整集所有镜头按序压入 **单通道 FIFO 队列（Concurrency=1）**。
-   - 切到 **「显存串行队列监控」** 页签，可实时看到 SSE 进度条与每次切换阶段时的 `VRAM Guard (/free)` 显存清理日志，确保 4060 8GB 绝不 OOM 爆显存。
-   - *注：如果本地暂未启动 ComfyUI，可先将分镜引擎下拉框切换为「分支 A: Blender Eevee」，立刻就能跑出真实 1080×1920 视频！*
+1. **整集排队渲染**：点击 **「整集串行渲染」** 按序入队。仅启用本机时任务串行，启用多台节点后可并行渲染。
+   - 在 **「显存串行队列监控」** 查看进度和显存清理日志。显存需求取决于模型、分辨率及其他 GPU 进程。
+   - 已安装 Blender 时可选择「分支 A: Blender Eevee」进行本机渲染。
 2. **审片与防废片拦截**：
    - 渲染完成后，在每个分镜卡片上直接播放竖屏预览；
    - 如果发现某一个镜头出现崩坏（多手指、闪烁、构图歪），直接点击该卡片的 **「防废片重抽 (v2)」**，系统会以最高优先级插队单独重跑这一镜并局部替换，无需重跑整集！

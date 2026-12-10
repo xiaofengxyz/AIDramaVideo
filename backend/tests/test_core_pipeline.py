@@ -168,7 +168,7 @@ def test_commercial_ffmpeg_composer_safe_zone_and_ducking(tmp_path: Path) -> Non
   assert "+faststart" in cmd_str
 
 
-def test_actor_hub_and_reroll_api_flow() -> None:
+def test_actor_hub_and_reroll_api_flow(queue_without_renderer) -> None:
   """验证全局演员跨剧复用、Fish Speech 软提醒、Toonflow 画布导入导出与单镜头重抽。"""
   import uuid
   tag = uuid.uuid4().hex[:6]
@@ -317,15 +317,16 @@ def test_actor_hub_and_reroll_api_flow() -> None:
     assert "[WanImageToVideo] OutOfMemoryError: CUDA out of memory" == err_text
 
 
-def test_distributed_cluster_fallback_when_remote_offline() -> None:
+def test_distributed_cluster_fallback_when_remote_offline(queue_without_renderer) -> None:
   """验证异地两台 5070 均离线/不可达时，安全校验放行 Tailscale 且自动回退本机 4060。"""
   import asyncio
   import uuid
   from app.queue.cluster_pool import cluster_pool
 
-  # 1. 安全白名单验证：允许 Tailscale 与 HTTPS 隧道，拦截公网裸奔 HTTP
+  # 1. 内网节点无需域名配置，远程域名需要显式授权。
   assert validate_service_url("http://100.64.0.11:8188/") == "http://100.64.0.11:8188"
-  assert validate_service_url("https://comfy-5070.example.com/") == "https://comfy-5070.example.com"
+  with pytest.raises(ValueError):
+    validate_service_url("https://comfy-5070.example.com/")
   with pytest.raises(ValueError):
     validate_service_url("http://8.8.8.8:8188")
 

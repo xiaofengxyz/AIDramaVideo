@@ -10,17 +10,19 @@
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 import re
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 import uuid
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, UploadFile, status
 
 from app.config import settings
 
 # Tailscale / CGNAT 加密虚拟局域网段 (100.64.0.0/10)
 TAILSCALE_CGNAT_NET = ip_network("100.64.0.0/10")
-# 严禁访问的云元数据 / 链路本地地址段 (防 SSRF)
-FORBIDDEN_LINK_LOCAL_NET = ip_network("169.254.0.0/16")
+# 本机和远程渲染节点支持的私网地址段。
+SERVICE_NETWORKS = tuple(ip_network(network) for network in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+)) + (TAILSCALE_CGNAT_NET,)
 
 # 允许上传的资产文件扩展名白名单
 ALLOWED_ASSET_EXTENSIONS = {
@@ -128,37 +130,34 @@ def validate_service_url(url: str) -> str:
   1. 本机回环 (`127.0.0.1` / `localhost`)；
   2. Tailscale 加密虚拟局域网 (`100.64.0.0/10`)；
   3. 私有局域网 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)；
-  4. 加密 HTTPS 隧道域名（如 Cloudflare Tunnel / FRP HTTPS）。
+  4. 管理员在 allowed_service_hosts 中明确列出的 HTTPS 隧道域名。
   严禁访问 `169.254.0.0/16` 等云元数据地址与明文 HTTP 公网地址。
   """
-  parsed = urlparse((url or "").strip())
+  value = (url or "").strip().rstrip("/")
+  if "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+    raise ValueError("服务 URL 含有非法字符")
+  parsed = urlsplit(value)
   if parsed.scheme not in ("http", "https"):
     raise ValueError(f"非法服务协议: {parsed.scheme}")
   host = (parsed.hostname or "").strip()
   if not host:
     raise ValueError("服务 URL 缺少主机名")
 
-  if host in settings.allowed_service_hosts:
-    return url.strip().rstrip("/")
-
+  if parsed.username is not None or parsed.query or parsed.fragment or "%" in parsed.netloc:
+    raise ValueError("服务基址不能包含凭据、查询参数、片段或编码主机名")
+  if parsed.port == 0:  # 读取 port 同时校验端口的格式和范围。
+    raise ValueError("服务 URL 的端口不能为 0")
   try:
     ip_obj = ip_address(host)
-    if ip_obj in FORBIDDEN_LINK_LOCAL_NET:
-      raise ValueError(f"SSRF 防护拦截：禁止访问链路本地/云元数据地址 ({host})")
-    if ip_obj in TAILSCALE_CGNAT_NET or ip_obj.is_private or ip_obj.is_loopback:
-      return url.strip().rstrip("/")
-    raise ValueError(
-        f"安全拦截：禁止明文直连公网裸奔 IP ({host})，请改用 Tailscale (100.x.y.z) 或 HTTPS 隧道"
-    )
-  except ValueError as exc:
-    if "安全拦截" in str(exc) or "SSRF" in str(exc):
-      raise
-    # 域名形式仅允许加密 HTTPS（如 Cloudflare Tunnel / FRP HTTPS）
-    if parsed.scheme == "https":
-      return url.strip().rstrip("/")
-    raise ValueError(
-        f"SSRF 防护拦截：外部域名 '{host}' 必须使用 HTTPS 加密隧道，或改用 Tailscale 内网 IP"
-    ) from exc
+  except ValueError:
+    # 域名以运维配置为信任边界，仅允许精确匹配，避免接受任意 HTTPS 目标。
+    trusted_hosts = {name.strip().lower() for name in settings.allowed_service_hosts}
+    if host in trusted_hosts and (parsed.scheme == "https" or host == "localhost"):
+      return value
+    raise ValueError("请使用已配置 DRAMA_ALLOWED_SERVICE_HOSTS 的 HTTPS 域名或内网 IP")
+  if ip_obj.is_loopback or any(ip_obj in network for network in SERVICE_NETWORKS):
+    return value
+  raise ValueError("服务 IP 必须属于回环、私网或 Tailscale 网段")
 
 
 def get_license_risk_warning(license_type: str) -> str:
@@ -200,6 +199,15 @@ def validate_commercial_license(license_type: str) -> str:
 
 ALLOWED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+
+
+async def save_uploaded_image(file: UploadFile, subdir: str) -> str:
+  """从 multipart 文件读取有界数据，校验图片并返回其相对媒体路径。"""
+  # Starlette 已将大文件暂存到磁盘。多读一个字节即可判断超限，内存占用有界。
+  content = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
+  if len(content) > MAX_IMAGE_UPLOAD_BYTES:
+    raise HTTPException(413, detail="图片大小超过 15 MB 上限")
+  return save_safe_image_bytes(original_filename=file.filename or "", content=content, subdir=subdir)
 
 
 def _has_valid_image_magic(content: bytes) -> bool:

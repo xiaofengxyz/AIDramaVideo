@@ -27,6 +27,16 @@ from app.renderers.comfyui_client import ComfyUIClient
 logger = logging.getLogger(__name__)
 
 
+async def _probe_node(base_url: str, api_token: str) -> dict:
+  """检查一个节点的地址和在线状态，让已失效的白名单配置只影响该节点。"""
+  try:
+    client = ComfyUIClient(base_url=base_url, api_token=api_token)
+  except ValueError as exc:
+    # 管理员可能在节点入库后收紧白名单；按离线处理并向工作台返回原因。
+    return {"online": False, "error": str(exc)}
+  return await client.check_health(timeout_sec=3.0)
+
+
 @dataclass
 class SelectedNode:
   """已选中并准备执行的 GPU 节点快照。"""
@@ -102,6 +112,7 @@ class GPUClusterPool:
       ]
 
     async def _probe(item):
+      """并发探测单个快照并单独提交状态。"""
       nid, name, base_url, token, enabled, is_local, priority, tier = item
       if not enabled:
         return {
@@ -116,8 +127,7 @@ class GPUClusterPool:
             "gpu_tier": tier,
             "error": "已手动禁用",
         }
-      client = ComfyUIClient(base_url=base_url, api_token=token)
-      health = await client.check_health(timeout_sec=3.0)
+      health = await _probe_node(base_url, token)
       now = datetime.now(timezone.utc)
       with SessionLocal() as db:
         node = db.get(GPUWorkerNode, nid)
@@ -191,10 +201,7 @@ class GPUClusterPool:
           if n.id not in excluded
       ]
 
-    local_fallback: Optional[SelectedNode] = None
     for cand in snapshots:
-      if cand.is_local:
-        local_fallback = cand
       if not cand.is_local and self._cooldown_until.get(cand.id, 0.0) > now_mono:
         logger.info("异地节点 [%s] 处于冷却期，继续尝试下一远程节点。", cand.name)
         continue
@@ -203,8 +210,7 @@ class GPUClusterPool:
       if require_idle and lock.locked():
         continue
 
-      client = ComfyUIClient(base_url=cand.base_url, api_token=cand.api_token)
-      health = await client.check_health(timeout_sec=3.0)
+      health = await _probe_node(cand.base_url, cand.api_token)
       with SessionLocal() as db:
         node = db.get(GPUWorkerNode, cand.id)
         if node:
@@ -232,13 +238,7 @@ class GPUClusterPool:
         )
         self._cooldown_until[cand.id] = now_mono + 60.0
 
-    # 仅当所有可用远程节点均离线/忙碌时，若本机未排除且空闲则回退本机
-    if local_fallback and (not require_idle or not self.get_node_lock(local_fallback.id).locked()):
-      logger.warning(
-          "所有远程算力节点当前均不可用，最后回退至本机节点 [%s]。", local_fallback.name
-      )
-      return local_fallback
-
+    # 本机同样经过探测，所有候选均不可用时由调用方决定等待或结束任务。
     return None
 
   def count_enabled_nodes(self) -> int:

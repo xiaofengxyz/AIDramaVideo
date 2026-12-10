@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.database import get_db
 from app.models import ActorAsset, Episode, Project, ProjectActorCast, Shot
 from app.queue.gpu_queue import gpu_queue
+from app.security import save_uploaded_image
 from app.schemas import (
     ComposeEpisodeRequest,
     EpisodeCreate,
@@ -668,18 +669,12 @@ async def upload_cast_outfit_portrait(
     db: Session = Depends(get_db),
 ) -> dict:
   """安全校验图片魔数与大小并绑定到 `ProjectActorCast.outfit_ref_image_path`。"""
-  from app.security import save_safe_image_bytes
 
   cast = db.get(ProjectActorCast, cast_id)
   if not cast or cast.project_id != project_id:
     raise HTTPException(status_code=404, detail="剧组选角记录不存在")
 
-  content = await file.read()
-  rel_path = save_safe_image_bytes(
-      original_filename=file.filename or "outfit.png",
-      content=content,
-      subdir=f"outfits/{project_id}",
-  )
+  rel_path = await save_uploaded_image(file, subdir=f"outfits/{project_id}")
   cast.outfit_ref_image_path = rel_path
   db.commit()
   return {"cast_id": cast.id, "outfit_ref_image_path": rel_path}
@@ -747,18 +742,12 @@ async def upload_shot_keyframe(
     db: Session = Depends(get_db),
 ) -> dict:
   """安全校验图片魔数与大小后锁定为 `Shot.keyframe_image_path`，渲染视频时将优先采用。"""
-  from app.security import save_safe_image_bytes
 
   shot = db.get(Shot, shot_id)
   if not shot:
     raise HTTPException(status_code=404, detail="分镜不存在")
 
-  content = await file.read()
-  rel_path = save_safe_image_bytes(
-      original_filename=file.filename or "keyframe.png",
-      content=content,
-      subdir=f"keyframes/{shot.episode_id}",
-  )
+  rel_path = await save_uploaded_image(file, subdir=f"keyframes/{shot.episode_id}")
   shot.keyframe_image_path = rel_path
   db.commit()
   return {"shot_id": shot.id, "keyframe_image_path": rel_path}

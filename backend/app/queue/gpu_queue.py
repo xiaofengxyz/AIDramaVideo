@@ -38,6 +38,8 @@ class SingleWorkerGPUQueue:
     """启动后台单通道消费协程，并执行断点续跑恢复。"""
     if self._running:
       return
+    # 每次应用生命周期使用当前事件循环，支持嵌入式服务停止后重新启动。
+    self._wakeup_event = asyncio.Event()
     self._running = True
     self._recover_interrupted_tasks()
     self._worker_task = asyncio.create_task(
@@ -56,6 +58,10 @@ class SingleWorkerGPUQueue:
       except asyncio.CancelledError:
         pass
       self._worker_task = None
+    # 停止领取后等待已派发的任务落库，避免渲染子进程与下次启动的恢复流程重叠。
+    if self._active_jobs:
+      await asyncio.gather(*self._active_jobs)
+      self._active_jobs.clear()
     logger.info("单卡串行 FIFO GPU 任务队列已停止。")
 
   def _recover_interrupted_tasks(self) -> None:
@@ -379,7 +385,12 @@ class SingleWorkerGPUQueue:
           )
           adapter = ComfyUIVideoAdapter(client=comfy_client)
           try:
-            result = await adapter.render(ctx, progress_callback=progress_cb)
+            if selected.is_local:
+              # 本机 Blender 与 ComfyUI 共用 GPU，必须跨引擎共用显卡互斥锁。
+              async with self._local_blender_lock:
+                result = await adapter.render(ctx, progress_callback=progress_cb)
+            else:
+              result = await adapter.render(ctx, progress_callback=progress_cb)
             break
           except Exception as node_exc:
             last_error = node_exc
