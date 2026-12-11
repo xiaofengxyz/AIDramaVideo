@@ -485,3 +485,91 @@ def test_universal_skill_loader_and_two_stage_keyframe() -> None:
   wf = adapter.build_generation_workflow(ctx, "ref_actor.png")
   assert wf["5"]["inputs"]["image"] == "locked_kf_001.png"
   assert "keyframe" in wf["16"]["inputs"]["filename_prefix"]
+
+
+def test_continuity_ledger_rolling_and_api() -> None:
+  """验证跨章连戏记忆账本滚动压缩、Prompt 格式化与 API 读写。"""
+  from app.agents.continuity_ledger import (
+      default_ledger,
+      format_ledger_for_prompt,
+      update_ledger_after_episode,
+  )
+
+  ledger = default_ledger()
+  cast_info = {
+      "c1": {"role_name": "女主林晚", "outfit": "雨夜黑色风衣，右臂擦伤"},
+  }
+  for ep_no in range(1, 7):
+    ledger = update_ledger_after_episode(
+        ledger,
+        episode_number=ep_no,
+        episode_title=f"第{ep_no}章",
+        shots=[
+            {
+                "cast_id": "c1",
+                "camera_preset": "MEDIUM_PUSH_IN",
+                "action_prompt": f"第{ep_no}章结尾在雨夜天台对峙",
+                "dialogue_text": f"第{ep_no}章核心台词",
+            }
+        ],
+        cast_id_to_info=cast_info,
+    )
+
+  # 最近 5 集详情保留，第 1 集自动压缩到 rolling_summary
+  assert len(ledger["episode_summaries"]) == 5
+  assert ledger["episode_summaries"][0]["episode_number"] == 2
+  assert "第1集" in ledger["rolling_summary"]
+  assert ledger["character_states"]["女主林晚"]["last_episode"] == 6
+  assert ledger["last_shot_anchor"]["episode_number"] == 6
+
+  prompt_text = format_ledger_for_prompt(ledger)
+  assert "跨章连戏记忆账本" in prompt_text
+  assert "女主林晚" in prompt_text
+
+  with TestClient(app) as client:
+    proj = client.post(
+        "/api/projects",
+        json={"title": "连戏测试剧", "genre": "都市爱情"},
+    ).json()
+    put_resp = client.put(
+        f"/api/projects/{proj['id']}/continuity-ledger",
+        json=ledger,
+    )
+    assert put_resp.status_code == 200
+    get_resp = client.get(f"/api/projects/{proj['id']}/continuity-ledger")
+    assert get_resp.status_code == 200
+    assert get_resp.json()["ledger"]["last_shot_anchor"]["episode_number"] == 6
+
+
+def test_openai_gateway_image_config_and_crud() -> None:
+  """验证 OpenAI 兼容 /v1/models 网关、双通道生图配置与项目/分集/分镜删除。"""
+  with TestClient(app) as client:
+    models_resp = client.get("/v1/models")
+    assert models_resp.status_code == 200
+    model_ids = [m["id"] for m in models_resp.json()["data"]]
+    assert "antigravity-general" in model_ids
+    assert "antigravity-director-historical" in model_ids
+
+    cfg_put = client.put(
+        "/api/projects/image-gen/config",
+        json={
+            "provider": "omniroute",
+            "omniroute_base_url": "https://omni.example.com/v1",
+            "omniroute_api_key": "sk-test-1234567890",
+            "omniroute_image_model": "image-gen",
+        },
+    )
+    assert cfg_put.status_code == 200
+    assert cfg_put.json()["provider"] == "omniroute"
+    assert "****" in cfg_put.json()["omniroute_api_key"]
+
+    p_del = client.post("/api/projects", json={"title": "待删除废剧", "genre": "都市"}).json()
+    ep_del = client.post(
+        f"/api/projects/{p_del['id']}/episodes", json={"episode_number": 1, "title": "废集"}
+    ).json()
+    sh_del = client.post(
+        f"/api/projects/episodes/{ep_del['id']}/shots", json={"sequence_order": 1, "action_prompt": "废镜"}
+    ).json()
+    assert client.delete(f"/api/projects/shots/{sh_del['id']}").status_code == 204
+    assert client.delete(f"/api/projects/episodes/{ep_del['id']}").status_code == 204
+    assert client.delete(f"/api/projects/{p_del['id']}").status_code == 204

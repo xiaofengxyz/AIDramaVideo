@@ -1,0 +1,37 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "default_ref.png"
+    },
+    "_meta": {
+      "title": "演员特写定妆照 (LivePortrait MIT 商用合规)"
+    }
+  },
+  "2": {
+    "class_type": "DownloadAndLoadLivePortraitModels",
+    "inputs": {
+      "precision": "fp16"
+    }
+  },
+  "3": {
+    "class_type": "LivePortraitProcess",
+    "inputs": {
+      "pipeline": ["2", 0],
+      "source_image": ["1", 0],
+      "lip_zero": false,
+      "eye_retargeting": true,
+      "lip_retargeting": true
+    }
+  },
+  "4": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["3", 0],
+      "frame_rate": 24,
+      "format": "video/h264-mp4",
+      "filename_prefix": "liveportrait_480p",
+      "save_output": true
+    }
+  }
+}

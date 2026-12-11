@@ -54,6 +54,19 @@ def create_project(
   return project
 
 
+@router.delete(
+    "/{project_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除短剧项目（级联清理其分集、分镜与剧组选角）",
+)
+def delete_project(project_id: str, db: Session = Depends(get_db)) -> None:
+  project = db.get(Project, project_id)
+  if not project:
+    raise HTTPException(status_code=404, detail="短剧项目不存在")
+  db.delete(project)
+  db.commit()
+
+
 @router.get(
     "/{project_id}/casts",
     response_model=List[ProjectActorCastOut],
@@ -148,6 +161,19 @@ def create_episode(
   return episode
 
 
+@router.delete(
+    "/episodes/{episode_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除分集（级联删除该集分镜）",
+)
+def delete_episode(episode_id: str, db: Session = Depends(get_db)) -> None:
+  episode = db.get(Episode, episode_id)
+  if not episode:
+    raise HTTPException(status_code=404, detail="分集不存在")
+  db.delete(episode)
+  db.commit()
+
+
 @router.get(
     "/episodes/{episode_id}/shots",
     response_model=List[ShotOut],
@@ -210,6 +236,19 @@ def update_shot(
       .where(Shot.id == shot.id)
   )
   return db.execute(stmt).scalar_one()
+
+
+@router.delete(
+    "/shots/{shot_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除单个分镜",
+)
+def delete_shot(shot_id: str, db: Session = Depends(get_db)) -> None:
+  shot = db.get(Shot, shot_id)
+  if not shot:
+    raise HTTPException(status_code=404, detail="分镜不存在")
+  db.delete(shot)
+  db.commit()
 
 
 @router.post(
@@ -457,8 +496,17 @@ async def breakdown_novel_to_shots(
       db.execute(select(Shot.id).where(Shot.episode_id == episode_id)).all()
   )
 
+  from app.agents.continuity_ledger import (
+      dump_ledger,
+      load_ledger,
+      update_ledger_after_episode,
+  )
+
   project = db.get(Project, episode.project_id)
   project_genre = project.genre if project else ""
+  current_ledger = load_ledger(
+      project.continuity_ledger_json if project else "{}"
+  )
 
   try:
     parsed_shots = await breakdown_novel_with_antigravity(
@@ -468,6 +516,7 @@ async def breakdown_novel_to_shots(
         target_shot_count=target_shots,
         prefer_h3_engine=prefer_engine,
         start_sequence=existing_count + 1,
+        continuity_ledger=current_ledger,
     )
   except ValueError as exc:
     raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -482,6 +531,27 @@ async def breakdown_novel_to_shots(
     db.add(shot)
     db.flush()
     created_ids.append(shot.id)
+
+  # 滚动更新跨章连戏记忆账本（供后续章节自动承接剧情、角色伤势/换装与尾镜锚点）
+  if project and parsed_shots:
+    cast_info = {
+        c.id: {
+            "role_name": c.role_name,
+            "outfit": c.outfit_override_prompt
+            or (c.actor.base_prompt if c.actor else ""),
+        }
+        for c in casts
+    }
+    updated_ledger = update_ledger_after_episode(
+        current_ledger,
+        episode_number=episode.episode_number,
+        episode_title=episode.title,
+        shots=parsed_shots,
+        cast_id_to_info=cast_info,
+        novel_excerpt=novel_text,
+    )
+    project.continuity_ledger_json = dump_ledger(updated_ledger)
+
   db.commit()
 
   stmt = (
@@ -509,6 +579,45 @@ def get_skills_catalog() -> dict:
       ],
       "discovered_skills": list_discovered_skills(),
   }
+
+
+@router.get(
+    "/{project_id}/continuity-ledger",
+    summary="查询项目的跨章连戏记忆账本（Continuity Ledger）",
+)
+def get_project_continuity_ledger(
+    project_id: str, db: Session = Depends(get_db)
+) -> dict:
+  """返回当前短剧的滚动前情提要、角色实时状态与上集尾镜锚点。"""
+  from app.agents.continuity_ledger import load_ledger
+
+  project = db.get(Project, project_id)
+  if not project:
+    raise HTTPException(status_code=404, detail="短剧项目不存在")
+  return {
+      "project_id": project.id,
+      "ledger": load_ledger(project.continuity_ledger_json),
+  }
+
+
+@router.put(
+    "/{project_id}/continuity-ledger",
+    summary="手动修正项目的跨章连戏记忆账本",
+)
+def update_project_continuity_ledger(
+    project_id: str, body: dict, db: Session = Depends(get_db)
+) -> dict:
+  """允许导演人工微调角色伤势/换装状态或前情提要。"""
+  from app.agents.continuity_ledger import dump_ledger, load_ledger
+
+  project = db.get(Project, project_id)
+  if not project:
+    raise HTTPException(status_code=404, detail="短剧项目不存在")
+
+  normalized = load_ledger(dump_ledger(body if isinstance(body, dict) else {}))
+  project.continuity_ledger_json = dump_ledger(normalized)
+  db.commit()
+  return {"project_id": project.id, "ledger": normalized}
 
 
 @router.post(
@@ -543,11 +652,14 @@ async def extract_project_characters(
       .all()
   }
 
+  from app.agents.continuity_ledger import load_ledger
+
   try:
     extracted = await extract_characters_with_antigravity(
         novel_text=novel_text,
         genre=project.genre or "",
         existing_actors=existing_actors,
+        continuity_ledger=load_ledger(project.continuity_ledger_json),
     )
   except ValueError as exc:
     raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -751,3 +863,17 @@ async def upload_shot_keyframe(
   shot.keyframe_image_path = rel_path
   db.commit()
   return {"shot_id": shot.id, "keyframe_image_path": rel_path}
+
+
+@router.get("/image-gen/config", summary="查询双通道生图配置（本地 ComfyUI / OmniRoute）")
+def get_image_gen_config() -> dict:
+  from app.renderers.image_gen_service import image_gen_service
+
+  return image_gen_service.get_config(mask_key=True)
+
+
+@router.put("/image-gen/config", summary="更新双通道生图配置（OmniRoute Base URL / Key / 模型）")
+def update_image_gen_config(body: dict) -> dict:
+  from app.renderers.image_gen_service import image_gen_service
+
+  return image_gen_service.save_config(body if isinstance(body, dict) else {})

@@ -1,0 +1,93 @@
+{
+  "1": {
+    "class_type": "UnetLoaderGGUF",
+    "inputs": {
+      "unet_name": "wan2.1-i2v-14b-480p-Q4_K_M.gguf"
+    },
+    "_meta": {
+      "title": "Wan2.1 I2V 14B 480P GGUF Q4 (Apache-2.0 商用合规, 适配 4060 8GB)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "cinematic vertical short drama, dramatic lighting, smooth motion",
+      "clip": ["7", 0]
+    },
+    "_meta": {
+      "title": "正向提示词 (自动注入全局演员人设 + 换装覆写)"
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "low quality, blurry, deformed hands, extra fingers, watermark",
+      "clip": ["7", 0]
+    },
+    "_meta": {
+      "title": "负向提示词"
+    }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "default_ref.png"
+    },
+    "_meta": {
+      "title": "首帧锁脸参考图 (支持 Blender 单帧构图或演员定妆照)"
+    }
+  },
+  "5": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "wan_2.1_vae.safetensors"
+    }
+  },
+  "6": {
+    "class_type": "WanImageToVideo",
+    "inputs": {
+      "positive": ["2", 0],
+      "negative": ["3", 0],
+      "vae": ["5", 0],
+      "start_image": ["4", 0],
+      "width": 480,
+      "height": 832,
+      "length": 49,
+      "batch_size": 1,
+      "seed": 42
+    },
+    "_meta": {
+      "title": "480x832 竖屏低显存动态视频生成"
+    }
+  },
+  "7": {
+    "class_type": "CLIPLoaderGGUF",
+    "inputs": {
+      "clip_name": "umt5-xxl-encoder-Q4_K_M.gguf",
+      "type": "wan"
+    }
+  },
+  "8": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": ["1", 0],
+      "lora_name": "none",
+      "strength_model": 0.8
+    },
+    "_meta": {
+      "title": "演员专属 LoRA 权重挂载"
+    }
+  },
+  "9": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["6", 0],
+      "frame_rate": 16,
+      "loop_count": 0,
+      "format": "video/h264-mp4",
+      "filename_prefix": "wan_480p",
+      "pingpong": false,
+      "save_output": true
+    }
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "1": {
+    "class_type": "VHS_LoadVideoPath",
+    "inputs": {
+      "video": "input_480p.mp4",
+      "force_rate": 0,
+      "frame_load_cap": 0
+    },
+    "_meta": {
+      "title": "加载分支 B 生成的 480x832 视频片段"
+    }
+  },
+  "2": {
+    "class_type": "UpscaleModelLoader",
+    "inputs": {
+      "model_name": "RealESRGAN_x4plus_anime_6B.pth"
+    },
+    "_meta": {
+      "title": "Real-ESRGAN_x4plus_anime_6B (BSD-3-Clause 商用合规)"
+    }
+  },
+  "3": {
+    "class_type": "ImageUpscaleWithModelBatched",
+    "inputs": {
+      "upscale_model": ["2", 0],
+      "images": ["1", 0],
+      "per_batch": 2,
+      "tile_size": 512,
+      "overlap": 32
+    },
+    "_meta": {
+      "title": "分块超分 (Tile=512 严防 RTX 4060 8GB OOM)"
+    }
+  },
+  "4": {
+    "class_type": "ImageScale",
+    "inputs": {
+      "image": ["3", 0],
+      "upscale_method": "lanczos",
+      "width": 1080,
+      "height": 1920,
+      "crop": "center"
+    },
+    "_meta": {
+      "title": "精确对齐 1080x1920 竖屏红果标准分辨率"
+    }
+  },
+  "5": {
+    "class_type": "RIFE VFI",
+    "inputs": {
+      "frames": ["4", 0],
+      "ckpt_name": "rife47.pth",
+      "multiplier": 2,
+      "fast_mode": true,
+      "ensemble": false
+    },
+    "_meta": {
+      "title": "RIFE 补帧至流畅 30fps (MIT 商用合规)"
+    }
+  },
+  "6": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["5", 0],
+      "frame_rate": 30,
+      "loop_count": 0,
+      "format": "video/h264-mp4",
+      "filename_prefix": "upscaled_1080p",
+      "pingpong": false,
+      "save_output": true
+    }
+  }
+}

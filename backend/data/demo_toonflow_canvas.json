@@ -1,0 +1,51 @@
+{
+  "toonflowCanvas": true,
+  "viewport": {
+    "x": 0,
+    "y": 0,
+    "zoom": 1
+  },
+  "nodes": [
+    {
+      "id": "tf_shot_1",
+      "type": "videoGenerationNode",
+      "position": {
+        "x": 100,
+        "y": 120
+      },
+      "label": "高燃摔杯特写",
+      "data": {
+        "prompt": "苏婉将香槟杯重重放下，眼神冰冷凌厉，特写慢动作",
+        "dialogue": "从今天起，苏氏集团我说了算！",
+        "duration": 2.2
+      }
+    },
+    {
+      "id": "tf_shot_2",
+      "type": "trumanMap",
+      "position": {
+        "x": 540,
+        "y": 120
+      },
+      "label": "宴会厅全景对峙",
+      "data": {
+        "promptModel": [
+          [
+            {
+              "type": "Text",
+              "text": "苏婉转身面向全场宾客，说道：“还有谁有意见？”"
+            }
+          ]
+        ],
+        "duration": 2.5
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "tf_edge_1",
+      "source": "tf_shot_1",
+      "target": "tf_shot_2"
+    }
+  ]
+}

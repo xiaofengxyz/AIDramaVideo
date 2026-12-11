@@ -12,3 +12,11 @@ node_modules/
 !.env.example
 /backend/data/*
 !/backend/data/demo_toonflow_canvas.json
+
+# Sensitive credentials and local account notes
+/backend/docs/account
+
+# Cloned third-party / external skill repositories
+/third_party/
+/drama-skills/
+/manju-laoli-skill/

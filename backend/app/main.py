@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from app.api import actors, nodes, projects, tasks, toonflow
+from app.api import actors, nodes, openai_compat, projects, tasks, toonflow
 from app.config import settings
 from app.database import init_db
 from app.queue.cluster_pool import cluster_pool
@@ -58,6 +58,7 @@ app.include_router(projects.router)
 app.include_router(tasks.router)
 app.include_router(toonflow.router)
 app.include_router(nodes.router)
+app.include_router(openai_compat.router)
 
 PREVIEW_EXTENSIONS = ALLOWED_IMAGE_EXTENSIONS | {".mp4", ".webm", ".mov", ".wav", ".mp3", ".flac"}
 
