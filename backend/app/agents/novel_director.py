@@ -16,7 +16,11 @@ import re
 from typing import Any, Dict, List, Optional
 
 from app.agents.continuity_ledger import format_ledger_for_prompt
-from app.agents.skill_loader import assemble_stage_skills, resolve_style_profile
+from app.agents.skill_loader import (
+    assemble_stage_skills,
+    detect_combat_scene,
+    resolve_style_profile,
+)
 from app.models import ActorAsset, ProjectActorCast
 
 logger = logging.getLogger(__name__)
@@ -32,6 +36,13 @@ ALLOWED_CAMERAS = {
     "CLOSEUP_PAN",
     "DRAMATIC_ZOOM",
     "PULL_OUT_REVEAL",
+}
+ALLOWED_VFX_PRESETS = {
+    "NONE",
+    "IMPACT_LIGHT",
+    "IMPACT_HEAVY",
+    "ULTIMATE_FLASH",
+    "SPEED_SLASH",
 }
 
 
@@ -64,27 +75,51 @@ def _build_character_extract_system_prompt(genre: str) -> tuple[str, List[str]]:
       "你的任务：从输入的小说文本中提取所有核心出场角色，输出可直接入库全局演员库（ActorAsset）"
       "与剧组选角表（ProjectActorCast）的标准 JSON 数组。\n\n"
       "输出格式铁律（只输出合法 JSON 数组，不要额外解释）：\n"
+      "若同一角色在小说中跨越了不同年龄段（如童年/少年/青年/老年）或切换了明显不同的服装造型"
+      "（如粗布麻衣/宗门白袍/战损玄甲），请拆分为多条记录并保持相同 `role_name`、区分 `age_stage` 与 `outfit_name`；"
+      "不同年龄段应匹配不同的 `matched_actor_id`（不同年龄段使用不同演员）。\n"
       "每个元素必须包含：\n"
-      "- `role_name`: string（小说中的角色名）\n"
+      "- `role_name`: string（小说中的逻辑角色全名，跨年龄段与多服装保持一致）\n"
+      "- `age_stage`: string（年龄阶段标签，如 \"默认\" / \"少年\" / \"青年\" / \"中年\" / \"老年\"）\n"
+      "- `outfit_name`: string（服装造型名，如 \"常服\" / \"宗门白袍\" / \"战损玄甲\"）\n"
       "- `gender`: \"male\" | \"female\" | \"unknown\"\n"
-      "- `age_range`: string（如 \"20-25岁\"、\"10岁左右\"）\n"
+      "- `age_range`: string（具体年龄段，如 \"20-25岁\"、\"10岁左右\"）\n"
       "- `is_lead`: boolean（是否主要角色）\n"
       "- `role_description`: string（简短人物小传与性格定位）\n"
-      "- `base_prompt`: string（用于生成定妆照的通用长相/体型/发型/气质描述，若角色名含易触发"
+      "- `base_prompt`: string（用于生成该年龄段演员定妆照的长相/体型/发型/气质描述，若角色名含易触发"
       "动物/物体歧义的绰号，必须显式写明为人类性别与年龄特征）\n"
-      "- `outfit_override_prompt`: string（本剧专属服装、配饰或战损造型描述）\n"
-      "- `matched_actor_id`: string | null（若现有全局演员库中有合适复用演员则填其 ID，否则填 null）\n\n"
+      "- `outfit_override_prompt`: string（本造型专属服装、配饰或战损细节描述）\n"
+      "- `matched_actor_id`: string | null（若现有全局演员库中有合适年龄与气质的复用演员则填其 ID，否则填 null）\n\n"
       f"=== 动态加载的外部成熟 Skill 规范 ===\n{external_md}"
   )
   return system_prompt, loaded_files
 
 
-def _build_director_system_prompt(genre: str) -> tuple[str, List[str]]:
-  """动态装配「导演拆镜」阶段的外部成熟 Skill + 本地硬件适配补丁。"""
-  bundle = assemble_stage_skills("director_storyboard", genre)
+def _build_director_system_prompt(
+    genre: str,
+    *,
+    is_combat: bool = False,
+    story_text: str = "",
+) -> tuple[str, List[str]]:
+  """动态装配「导演拆镜」阶段的外部成熟 Skill + 情节专项 Skill + 本地硬件适配补丁。"""
+  bundle = assemble_stage_skills(
+      "director_storyboard",
+      genre,
+      is_combat=is_combat,
+      story_text=story_text,
+  )
   profile = bundle["style_profile"]
   loaded_files: List[str] = bundle["loaded_files"]
   external_md: str = bundle["combined_markdown"]
+
+  combat_hint = (
+      "5. 【高燃打斗本地特效铁律】：当前片段含显著打斗/法术戏，严格遵循「单镜 2~3 秒一镜一完整物理动作、"
+      "起-爆-顿-收四拍、受击必有物理回执、特效具象三层材质（核心高亮+能量体+环境反光碎屑）」，"
+      "并为命中/大招镜头指定合理的 `vfx_preset`（`IMPACT_LIGHT` / `IMPACT_HEAVY` / `ULTIMATE_FLASH` / `SPEED_SLASH`）"
+      "与命中时刻 `vfx_impact_time_sec`。\n"
+      if is_combat
+      else ""
+  )
 
   system_prompt = (
       "你是一位精通竖屏商业短剧的资深编剧兼分镜导演，严格遵循下方动态加载的 Toonflow 与 "
@@ -101,9 +136,15 @@ def _build_director_system_prompt(genre: str) -> tuple[str, List[str]]:
       "传染并确保能加载本镜角色锁脸定妆照或独立关键帧首图）。\n"
       "4. 【对白洁净与防歧义铁律】：`dialogue_text` 仅写纯台词，严禁包含角色名前缀、旁白或动作词；"
       "`action_prompt` 中若涉及带有动物/物品歧义的绰号，必须用具体人类外貌特征替代。\n"
-      "5. 【输出格式】：只输出合法 JSON 数组，不要输出任何额外文字。每个元素包含：\n"
+      f"{combat_hint}"
+      "6. 【输出格式】：只输出合法 JSON 数组，不要输出任何额外文字。每个元素包含：\n"
       "   - `role_name`: string（主说话人或主焦点角色名）\n"
+      "   - `age_stage`: string（可选，指定本镜角色年龄段，如 \"少年\" / \"青年\"，不填则用默认变体）\n"
+      "   - `outfit_name`: string（可选，指定本镜角色服装造型名，如 \"常服\" / \"战损玄甲\"）\n"
+      "   - `secondary_roles`: string[]（可选，同框对手或配角名列表，供双人锁脸 R2V 使用）\n"
       "   - `render_engine`: \"COMFYUI_MINIMAX_H3\" | \"BLENDER_EEVEE\" | \"COMFYUI_WAN_I2V\" | \"COMFYUI_LIVEPORTRAIT\"\n"
+      "   - `vfx_preset`: \"NONE\" | \"IMPACT_LIGHT\" | \"IMPACT_HEAVY\" | \"ULTIMATE_FLASH\" | \"SPEED_SLASH\"\n"
+      "   - `vfx_impact_time_sec`: number（0.0 ~ 5.0，0 表示自动在中后段触发）\n"
       "   - `is_golden_3s`: boolean\n"
       "   - `chain_from_prev`: boolean\n"
       "   - `dialogue_text`: string（纯对白 ≤15字；无台词填 \"\"）\n"
@@ -162,15 +203,20 @@ async def extract_characters_with_antigravity(
   raw_chars = extract_json_array("".join(chunks))
   profile = resolve_style_profile(genre)
   normalized_chars: List[Dict[str, Any]] = []
-  seen_names = set()
+  seen_variants = set()
 
   for item in raw_chars:
     name = str(item.get("role_name") or "").strip()
-    if not name or name in seen_names:
+    age_stage = str(item.get("age_stage") or "默认").strip()[:32] or "默认"
+    outfit_name = str(item.get("outfit_name") or "常服").strip()[:64] or "常服"
+    variant_key = (name, age_stage, outfit_name)
+    if not name or variant_key in seen_variants:
       continue
-    seen_names.add(name)
+    seen_variants.add(variant_key)
     normalized_chars.append({
         "role_name": name[:100],
+        "age_stage": age_stage,
+        "outfit_name": outfit_name,
         "gender": str(item.get("gender") or "unknown").strip()[:20],
         "age_range": str(item.get("age_range") or "").strip()[:32],
         "is_lead": bool(item.get("is_lead", False)),
@@ -197,13 +243,38 @@ def normalize_director_shots(
     start_sequence: int = 1,
     prefer_h3_engine: str = "COMFYUI_MINIMAX_H3",
 ) -> List[Dict[str, Any]]:
-  """通用分镜规范化与渲染前质检门禁（零单剧硬编码）。"""
+  """通用分镜规范化与渲染前质检门禁（支持多年龄/多服装精准匹配与打斗特效预设校验）。"""
   role_to_cast: Dict[str, str] = {}
+  exact_variant_map: Dict[tuple[str, str, str], str] = {}
+  role_stage_map: Dict[tuple[str, str], str] = {}
+  role_outfit_map: Dict[tuple[str, str], str] = {}
+
   for c in casts:
-    if c.role_name:
-      role_to_cast[c.role_name.strip()] = c.id
+    rname = (c.role_name or "").strip()
+    stage = (getattr(c, "age_stage", None) or "默认").strip()
+    outfit = (getattr(c, "outfit_name", None) or "常服").strip()
+    if rname:
+      exact_variant_map[(rname, stage, outfit)] = c.id
+      role_stage_map.setdefault((rname, stage), c.id)
+      role_outfit_map.setdefault((rname, outfit), c.id)
+      # 默认变体优先作为该角色名的兜底映射
+      if getattr(c, "is_default_variant", True) or rname not in role_to_cast:
+        role_to_cast[rname] = c.id
     if c.actor and c.actor.stage_name:
       role_to_cast.setdefault(c.actor.stage_name.strip(), c.id)
+
+  def _resolve_cast_id(
+      rname: str, stage: str = "", outfit: str = ""
+  ) -> Optional[str]:
+    if not rname:
+      return None
+    if stage and outfit and (rname, stage, outfit) in exact_variant_map:
+      return exact_variant_map[(rname, stage, outfit)]
+    if stage and (rname, stage) in role_stage_map:
+      return role_stage_map[(rname, stage)]
+    if outfit and (rname, outfit) in role_outfit_map:
+      return role_outfit_map[(rname, outfit)]
+    return role_to_cast.get(rname)
 
   normalized: List[Dict[str, Any]] = []
   prev_camera: Optional[str] = None
@@ -212,7 +283,9 @@ def normalize_director_shots(
   for idx, item in enumerate(raw_shots):
     seq = start_sequence + idx
     role_name = str(item.get("role_name") or "").strip()
-    cast_id: Optional[str] = role_to_cast.get(role_name)
+    age_stage = str(item.get("age_stage") or "").strip()
+    outfit_name = str(item.get("outfit_name") or "").strip()
+    cast_id: Optional[str] = _resolve_cast_id(role_name, age_stage, outfit_name)
     action_prompt = str(item.get("action_prompt") or "").strip()
     dialogue_text = str(item.get("dialogue_text") or "").strip()
 
@@ -260,10 +333,48 @@ def normalize_director_shots(
           f"{action_prompt} 纯净画面，无任何字幕、无文字（no subtitles, no text on screen）。"
       )
 
+    # 解析同框对手/配角变体 ID 列表（供双人打斗 R2V 锁脸不串年龄）
+    secondary_ids: List[str] = []
+    raw_secondary = item.get("secondary_roles")
+    if isinstance(raw_secondary, list):
+      for sec_name in raw_secondary:
+        sec_str = str(sec_name or "").strip()
+        sec_cid = _resolve_cast_id(sec_str, age_stage, "")
+        if sec_cid and sec_cid != cast_id and sec_cid not in secondary_ids:
+          secondary_ids.append(sec_cid)
+
+    # 校验打斗后期特效预设与命中时间点
+    vfx_preset = str(item.get("vfx_preset") or "NONE").strip().upper()
+    if vfx_preset not in ALLOWED_VFX_PRESETS:
+      vfx_preset = "NONE"
+    try:
+      vfx_impact_time = max(
+          0.0, min(duration, float(item.get("vfx_impact_time_sec") or 0.0))
+      )
+    except (TypeError, ValueError):
+      vfx_impact_time = 0.0
+
+    # 若为打斗镜头且未显式指定动作/音效，自动绑定本地默认 BVH 动作与 48kHz 商用卡点音效
+    default_sfx = ""
+    default_bvh = ""
+    if vfx_preset != "NONE":
+      from app.postprod.combat_assets import (
+          resolve_default_bvh_for_preset,
+          resolve_default_sfx_for_preset,
+      )
+
+      default_sfx = resolve_default_sfx_for_preset(vfx_preset)
+      default_bvh = resolve_default_bvh_for_preset(vfx_preset)
+
     normalized.append({
         "sequence_order": seq,
         "cast_id": cast_id,
+        "secondary_cast_ids_json": json.dumps(secondary_ids, ensure_ascii=False),
         "render_engine": engine,
+        "vfx_preset": vfx_preset,
+        "vfx_impact_time_sec": vfx_impact_time,
+        "bvh_motion_path": default_bvh,
+        "sfx_path": default_sfx,
         "is_golden_3s": is_golden,
         "chain_from_prev": chain_from_prev,
         "dialogue_text": dialogue_text,
@@ -299,20 +410,27 @@ async def breakdown_novel_with_antigravity(
         "未安装官方 `google-antigravity` SDK，请执行: pip install google-antigravity"
     ) from exc
 
-  system_prompt, loaded_skills = _build_director_system_prompt(genre)
+  is_combat = detect_combat_scene(clean_novel)
+  system_prompt, loaded_skills = _build_director_system_prompt(
+      genre, is_combat=is_combat, story_text=clean_novel
+  )
   logger.info(
-      "导演拆镜已动态挂载 %d 个外部 Skill (genre=%s): %s",
+      "导演拆镜已动态挂载 %d 个外部 Skill (genre=%s, is_combat=%s): %s",
       len(loaded_skills),
       genre or "default",
+      is_combat,
       loaded_skills,
   )
 
   cast_lines = []
   for i, c in enumerate(casts, start=1):
     actor_name = c.actor.stage_name if c.actor else "未绑定"
+    age_stage = getattr(c, "age_stage", None) or "默认"
+    outfit_name = getattr(c, "outfit_name", None) or "常服"
     outfit = c.outfit_override_prompt or (c.actor.base_prompt if c.actor else "")
     cast_lines.append(
-        f"- <Picture {i}> 剧内角色名：{c.role_name}（演员：{actor_name}，造型：{outfit}）"
+        f"- <Picture {i}> 逻辑角色：{c.role_name} | 年龄段：{age_stage} | 服装：{outfit_name}"
+        f"（饰演演员：{actor_name}，造型详情：{outfit}）"
     )
   cast_summary = "\n".join(cast_lines) if cast_lines else "（当前剧组暂无预绑定角色）"
 

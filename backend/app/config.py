@@ -80,6 +80,8 @@ class Settings(BaseSettings):
         self.asset_dir / "actors",
         self.asset_dir / "casts",
         self.asset_dir / "audio",
+        self.asset_dir / "motions",
+        self.asset_dir / "sfx",
         self.output_dir,
         self.output_dir / "shots",
         self.output_dir / "episodes",

@@ -8,7 +8,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
-from app.models import ActorAsset, Episode, Project, ProjectActorCast, Shot
+from app.models import (
+    ActorAsset,
+    Episode,
+    Project,
+    ProjectActorCast,
+    ProjectCharacter,
+    Shot,
+)
 from app.queue.gpu_queue import gpu_queue
 from app.security import save_uploaded_image
 from app.schemas import (
@@ -17,6 +24,9 @@ from app.schemas import (
     EpisodeOut,
     ProjectActorCastCreate,
     ProjectActorCastOut,
+    ProjectActorCastUpdate,
+    ProjectCharacterCreate,
+    ProjectCharacterOut,
     ProjectCreate,
     ProjectOut,
     RenderTaskOut,
@@ -67,10 +77,102 @@ def delete_project(project_id: str, db: Session = Depends(get_db)) -> None:
   db.commit()
 
 
+def _get_or_create_project_character(
+    db: Session,
+    *,
+    project_id: str,
+    canonical_name: str,
+    bio: str = "",
+    is_lead: bool = False,
+) -> ProjectCharacter:
+  """按逻辑角色名查找或自动创建 ProjectCharacter，保证跨年龄/换装共享同一身份锚点。"""
+  clean_name = canonical_name.strip()
+  existing = db.execute(
+      select(ProjectCharacter).where(
+          ProjectCharacter.project_id == project_id,
+          ProjectCharacter.canonical_name == clean_name,
+      )
+  ).scalar_one_or_none()
+  if existing:
+    if is_lead and not existing.is_lead:
+      existing.is_lead = True
+    if bio and not existing.bio:
+      existing.bio = bio
+    return existing
+
+  char = ProjectCharacter(
+      project_id=project_id,
+      canonical_name=clean_name,
+      bio=bio,
+      is_lead=is_lead,
+  )
+  db.add(char)
+  db.flush()
+  return char
+
+
+@router.get(
+    "/{project_id}/characters",
+    response_model=List[ProjectCharacterOut],
+    summary="查询剧内逻辑角色列表（含各年龄段与服装造型变体）",
+)
+def list_project_characters(
+    project_id: str, db: Session = Depends(get_db)
+) -> List[ProjectCharacter]:
+  stmt = (
+      select(ProjectCharacter)
+      .options(
+          joinedload(ProjectCharacter.variants).joinedload(
+              ProjectActorCast.actor
+          )
+      )
+      .where(ProjectCharacter.project_id == project_id)
+      .order_by(
+          ProjectCharacter.is_lead.desc(), ProjectCharacter.created_at.asc()
+      )
+  )
+  return list(db.execute(stmt).unique().scalars().all())
+
+
+@router.post(
+    "/{project_id}/characters",
+    response_model=ProjectCharacterOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="创建剧内逻辑角色主身份",
+)
+def create_project_character(
+    project_id: str,
+    body: ProjectCharacterCreate,
+    db: Session = Depends(get_db),
+) -> ProjectCharacter:
+  if not db.get(Project, project_id):
+    raise HTTPException(status_code=404, detail="短剧项目不存在")
+  char = ProjectCharacter(project_id=project_id, **body.model_dump())
+  db.add(char)
+  try:
+    db.commit()
+  except IntegrityError as exc:
+    db.rollback()
+    raise HTTPException(
+        status_code=409,
+        detail=f"该剧内已存在逻辑角色 '{body.canonical_name}'",
+    ) from exc
+  stmt = (
+      select(ProjectCharacter)
+      .options(
+          joinedload(ProjectCharacter.variants).joinedload(
+              ProjectActorCast.actor
+          )
+      )
+      .where(ProjectCharacter.id == char.id)
+  )
+  return db.execute(stmt).unique().scalar_one()
+
+
 @router.get(
     "/{project_id}/casts",
     response_model=List[ProjectActorCastOut],
-    summary="查询剧组选角与换装覆写表",
+    summary="查询剧组选角与多年龄/多服装造型变体表",
 )
 def list_project_casts(
     project_id: str, db: Session = Depends(get_db)
@@ -79,7 +181,12 @@ def list_project_casts(
       select(ProjectActorCast)
       .options(joinedload(ProjectActorCast.actor))
       .where(ProjectActorCast.project_id == project_id)
-      .order_by(ProjectActorCast.is_lead.desc(), ProjectActorCast.created_at.asc())
+      .order_by(
+          ProjectActorCast.is_lead.desc(),
+          ProjectActorCast.role_name.asc(),
+          ProjectActorCast.is_default_variant.desc(),
+          ProjectActorCast.created_at.asc(),
+      )
   )
   return list(db.execute(stmt).scalars().all())
 
@@ -88,20 +195,39 @@ def list_project_casts(
     "/{project_id}/casts",
     response_model=ProjectActorCastOut,
     status_code=status.HTTP_201_CREATED,
-    summary="从全局演员库指派演员并配置剧内换装/改名覆写",
+    summary="从全局演员库指派演员并配置角色年龄段/服装造型变体",
 )
 def bind_actor_to_project(
     project_id: str,
     body: ProjectActorCastCreate,
     db: Session = Depends(get_db),
 ) -> ProjectActorCast:
-  """实现跨剧复用“换装/改名不换脸”的核心映射接口。"""
+  """支持同一角色在不同年龄段绑定不同演员，及同一演员配置多套服装造型。"""
   if not db.get(Project, project_id):
     raise HTTPException(status_code=404, detail="短剧项目不存在")
   if not db.get(ActorAsset, body.actor_id):
     raise HTTPException(status_code=404, detail="全局演员资产不存在")
 
-  cast = ProjectActorCast(project_id=project_id, **body.model_dump())
+  data = body.model_dump()
+  data["age_stage"] = (data.get("age_stage") or "默认").strip() or "默认"
+  data["outfit_name"] = (data.get("outfit_name") or "常服").strip() or "常服"
+
+  # 自动挂接逻辑角色主身份（保障跨年龄换演员与多服装的连戏贯通）
+  if data.get("character_id"):
+    char = db.get(ProjectCharacter, data["character_id"])
+    if not char or char.project_id != project_id:
+      raise HTTPException(status_code=404, detail="关联的逻辑角色不存在")
+  else:
+    char = _get_or_create_project_character(
+        db,
+        project_id=project_id,
+        canonical_name=data["role_name"],
+        bio=data.get("role_description") or "",
+        is_lead=bool(data.get("is_lead", False)),
+    )
+    data["character_id"] = char.id
+
+  cast = ProjectActorCast(project_id=project_id, **data)
   db.add(cast)
   try:
     db.commit()
@@ -109,7 +235,10 @@ def bind_actor_to_project(
     db.rollback()
     raise HTTPException(
         status_code=409,
-        detail=f"该剧内已存在角色名 '{body.role_name}'",
+        detail=(
+            f"该剧内已存在相同造型变体：'{body.role_name}' "
+            f"[{data['age_stage']} / {data['outfit_name']}]"
+        ),
     ) from exc
 
   stmt = (
@@ -118,6 +247,61 @@ def bind_actor_to_project(
       .where(ProjectActorCast.id == cast.id)
   )
   return db.execute(stmt).scalar_one()
+
+
+@router.patch(
+    "/{project_id}/casts/{cast_id}",
+    response_model=ProjectActorCastOut,
+    summary="更新角色造型变体（更换饰演演员/换装/覆写音色）",
+)
+def update_project_cast(
+    project_id: str,
+    cast_id: str,
+    body: ProjectActorCastUpdate,
+    db: Session = Depends(get_db),
+) -> ProjectActorCast:
+  cast = db.get(ProjectActorCast, cast_id)
+  if not cast or cast.project_id != project_id:
+    raise HTTPException(status_code=404, detail="剧组造型变体不存在")
+
+  updates = body.model_dump(exclude_unset=True)
+  if "actor_id" in updates and updates["actor_id"]:
+    if not db.get(ActorAsset, updates["actor_id"]):
+      raise HTTPException(status_code=404, detail="目标全局演员资产不存在")
+
+  for field, value in updates.items():
+    setattr(cast, field, value)
+
+  try:
+    db.commit()
+  except IntegrityError as exc:
+    db.rollback()
+    raise HTTPException(
+        status_code=409,
+        detail="更新失败：同一角色下已存在相同的年龄段与服装造型组合",
+    ) from exc
+
+  stmt = (
+      select(ProjectActorCast)
+      .options(joinedload(ProjectActorCast.actor))
+      .where(ProjectActorCast.id == cast.id)
+  )
+  return db.execute(stmt).scalar_one()
+
+
+@router.delete(
+    "/{project_id}/casts/{cast_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除角色造型变体",
+)
+def delete_project_cast(
+    project_id: str, cast_id: str, db: Session = Depends(get_db)
+) -> None:
+  cast = db.get(ProjectActorCast, cast_id)
+  if not cast or cast.project_id != project_id:
+    raise HTTPException(status_code=404, detail="剧组造型变体不存在")
+  db.delete(cast)
+  db.commit()
 
 
 @router.get(
@@ -532,11 +716,14 @@ async def breakdown_novel_to_shots(
     db.flush()
     created_ids.append(shot.id)
 
-  # 滚动更新跨章连戏记忆账本（供后续章节自动承接剧情、角色伤势/换装与尾镜锚点）
+  # 滚动更新跨章连戏记忆账本（供后续章节自动承接剧情、年龄段、换装、演员与尾镜锚点）
   if project and parsed_shots:
     cast_info = {
         c.id: {
             "role_name": c.role_name,
+            "age_stage": c.age_stage or "默认",
+            "outfit_name": c.outfit_name or "常服",
+            "actor_stage_name": c.actor.stage_name if c.actor else "",
             "outfit": c.outfit_override_prompt
             or (c.actor.base_prompt if c.actor else ""),
         }
@@ -642,7 +829,7 @@ async def extract_project_characters(
   existing_actors = list(db.execute(select(ActorAsset)).scalars().all())
   existing_actor_ids = {a.id for a in existing_actors}
   existing_casts = {
-      c.role_name: c
+      (c.role_name, c.age_stage or "默认", c.outfit_name or "常服"): c
       for c in db.execute(
           select(ProjectActorCast).where(
               ProjectActorCast.project_id == project_id
@@ -675,17 +862,25 @@ async def extract_project_characters(
   if auto_create:
     for item in extracted["characters"]:
       role_name = item["role_name"]
+      age_stage = (item.get("age_stage") or "默认").strip() or "默认"
+      outfit_name = (item.get("outfit_name") or "常服").strip() or "常服"
+      # 不同年龄段使用独立艺名（如 "林渊(少年)"），实现不同年龄段自动匹配不同演员
+      stage_key = (
+          f"{role_name}({age_stage})"
+          if age_stage and age_stage != "默认"
+          else role_name
+      )
+
       actor_id = item.get("matched_actor_id")
       if actor_id not in existing_actor_ids:
-        # 按同名艺名复用，否则创建新的全局演员资产
         same_stage = db.execute(
-            select(ActorAsset).where(ActorAsset.stage_name == role_name)
+            select(ActorAsset).where(ActorAsset.stage_name == stage_key)
         ).scalar_one_or_none()
         if same_stage:
           actor_id = same_stage.id
         else:
           new_actor = ActorAsset(
-              stage_name=role_name,
+              stage_name=stage_key[:100],
               gender=item["gender"],
               age_range=item["age_range"],
               base_prompt=item["base_prompt"],
@@ -698,23 +893,36 @@ async def extract_project_characters(
           existing_actor_ids.add(actor_id)
           created_actors += 1
 
-      if role_name not in existing_casts:
+      variant_key = (role_name, age_stage, outfit_name)
+      if variant_key not in existing_casts:
+        char = _get_or_create_project_character(
+            db,
+            project_id=project_id,
+            canonical_name=role_name,
+            bio=item["role_description"],
+            is_lead=item["is_lead"],
+        )
         cast = ProjectActorCast(
             project_id=project_id,
+            character_id=char.id,
             actor_id=actor_id,
             role_name=role_name,
+            age_stage=age_stage,
+            outfit_name=outfit_name,
             role_description=item["role_description"],
             outfit_override_prompt=item["outfit_override_prompt"],
             is_lead=item["is_lead"],
         )
         db.add(cast)
         db.flush()
-        existing_casts[role_name] = cast
+        existing_casts[variant_key] = cast
         created_casts += 1
       result_items.append({
           "role_name": role_name,
+          "age_stage": age_stage,
+          "outfit_name": outfit_name,
           "actor_id": actor_id,
-          "cast_id": existing_casts[role_name].id,
+          "cast_id": existing_casts[variant_key].id,
           "outfit_override_prompt": item["outfit_override_prompt"],
       })
     db.commit()
@@ -877,3 +1085,79 @@ def update_image_gen_config(body: dict) -> dict:
   from app.renderers.image_gen_service import image_gen_service
 
   return image_gen_service.save_config(body if isinstance(body, dict) else {})
+
+
+@router.get(
+    "/assets/library",
+    summary="查询本地 BVH 动作库与 48kHz 商用打斗 SFX 音效库",
+)
+def get_local_combat_asset_library() -> dict:
+  """返回 `data/assets/motions/*.bvh` 与 `data/assets/sfx/*.wav` 清单，支持即插即用扩展。"""
+  from app.postprod.combat_assets import (
+      VFX_PRESET_DEFAULT_BVH,
+      VFX_PRESET_DEFAULT_SFX,
+      list_local_combat_assets,
+  )
+
+  return {
+      **list_local_combat_assets(),
+      "preset_default_sfx": VFX_PRESET_DEFAULT_SFX,
+      "preset_default_bvh": VFX_PRESET_DEFAULT_BVH,
+  }
+
+
+@router.post(
+    "/shots/{shot_id}/generate-vfx-keyframe",
+    summary="用 Blender 导出带真实 3D 剑气/冲击波与 BVH 动作的首帧图（供 MiniMax-H3 FL2VA 图生视频）",
+)
+async def generate_shot_vfx_keyframe(
+    shot_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+  """调用本地 Blender 无头引擎渲染命中瞬间的 3D 动作与特效首帧 PNG，自动回填 `keyframe_image_path`。"""
+  from app.postprod.combat_assets import (
+      resolve_default_bvh_for_preset,
+      resolve_default_sfx_for_preset,
+  )
+  from app.renderers.base import ShotRenderContext
+  from app.renderers.blender_adapter import BlenderHeadlessAdapter
+
+  stmt = (
+      select(Shot)
+      .options(
+          joinedload(Shot.cast).joinedload(ProjectActorCast.actor),
+          joinedload(Shot.episode).joinedload(Episode.project),
+      )
+      .where(Shot.id == shot_id)
+  )
+  shot = db.execute(stmt).scalar_one_or_none()
+  if not shot:
+    raise HTTPException(status_code=404, detail="分镜不存在")
+
+  # 若未指定 VFX 预设则默认使用重击破防，并自动补齐默认 BVH 动作与卡点音效
+  if not shot.vfx_preset or shot.vfx_preset == "NONE":
+    shot.vfx_preset = "IMPACT_HEAVY"
+  if not shot.bvh_motion_path:
+    shot.bvh_motion_path = resolve_default_bvh_for_preset(shot.vfx_preset)
+  if not shot.sfx_path:
+    shot.sfx_path = resolve_default_sfx_for_preset(shot.vfx_preset)
+
+  ctx = ShotRenderContext.from_orm_shot(shot)
+  adapter = BlenderHeadlessAdapter()
+  try:
+    rel_png = await adapter.render_vfx_keyframe(ctx)
+  except Exception as exc:
+    raise HTTPException(
+        status_code=500,
+        detail=f"Blender 3D 特效首帧渲染失败（请确认本机已安装 Blender）: {exc}",
+    ) from exc
+
+  shot.keyframe_image_path = rel_png
+  db.commit()
+  return {
+      "shot_id": shot.id,
+      "keyframe_image_path": rel_png,
+      "vfx_preset": shot.vfx_preset,
+      "bvh_motion_path": shot.bvh_motion_path,
+      "sfx_path": shot.sfx_path,
+  }

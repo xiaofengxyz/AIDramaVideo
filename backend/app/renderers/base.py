@@ -38,9 +38,13 @@ class ShotRenderContext:
   chain_from_prev: bool = False
   prev_shot_last_frame_path: str = ""
 
-  # 自动注入的演员跨剧复用资产
+  # 自动注入的演员跨剧复用资产与年龄/服装造型变体信息
   actor_stage_name: str = ""
   role_name: str = ""
+  age_stage: str = "默认"
+  outfit_name: str = "常服"
+  vfx_preset: str = "NONE"
+  vfx_impact_time_sec: float = 0.0
   merged_positive_prompt: str = ""
   negative_prompt: str = ""
   actor_reference_image: str = ""
@@ -100,11 +104,23 @@ class ShotRenderContext:
       from app.agents.skill_loader import resolve_style_profile
 
       style_lock = resolve_style_profile(project_genre).visual_style_lock
+      # 显式注入当前变体的年龄段与换装覆写，防止视频模型忽略换装只照抄底图衣服
+      outfit_lock = ""
+      if shot.cast and shot.cast.outfit_override_prompt:
+        age_tag = (
+            f"（{shot.cast.age_stage}阶段）"
+            if getattr(shot.cast, "age_stage", "默认") not in ("", "默认")
+            else ""
+        )
+        outfit_lock = (
+            f"【造型锁定】主角{age_tag}必须严格穿着「{shot.cast.outfit_override_prompt.strip()}」，"
+            "严禁擅自更换服装或年龄外貌。\n"
+        )
       quality_block = (
           f"【画质与禁令】{style_lock}"
           "纯净画面，无任何字幕、无文字、无水印（no subtitles, no captions, no text on screen）。"
       )
-      merged_prompt = f"{clean_action}\n{speech_block}\n{quality_block}"
+      merged_prompt = f"{clean_action}\n{outfit_lock}{speech_block}\n{quality_block}"
     else:
       prompt_parts = []
       if actor and actor.lora_trigger_word:
@@ -147,6 +163,16 @@ class ShotRenderContext:
         keyframe_image_path=shot.keyframe_image_path,
         actor_stage_name=actor.stage_name if actor else "",
         role_name=shot.cast.role_name if shot.cast else "",
+        age_stage=(
+            getattr(shot.cast, "age_stage", "默认") if shot.cast else "默认"
+        ),
+        outfit_name=(
+            getattr(shot.cast, "outfit_name", "常服") if shot.cast else "常服"
+        ),
+        vfx_preset=getattr(shot, "vfx_preset", "NONE") or "NONE",
+        vfx_impact_time_sec=float(
+            getattr(shot, "vfx_impact_time_sec", 0.0) or 0.0
+        ),
         merged_positive_prompt=merged_prompt,
         negative_prompt=actor.negative_prompt if actor else "",
         actor_reference_image=ref_image,
@@ -157,7 +183,10 @@ class ShotRenderContext:
         lora_trigger_word=actor.lora_trigger_word if actor else "",
         lora_weight=actor.lora_weight if actor else 0.8,
         tts_provider=actor.tts_provider if actor else "cosyvoice2",
-        tts_voice_id=actor.tts_voice_id if actor else "",
+        tts_voice_id=(
+            (getattr(shot.cast, "voice_override_id", "") if shot.cast else "")
+            or (actor.tts_voice_id if actor else "")
+        ),
         model_3d_path=actor.model_3d_path if actor else "",
         model_3d_format=actor.model_3d_format if actor else "vrm",
         material_overrides=mat_overrides,

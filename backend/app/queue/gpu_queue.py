@@ -324,7 +324,9 @@ class SingleWorkerGPUQueue:
                   settings.data_dir
               ).as_posix()
 
-      # 自动为 H3 R2V 注入同剧组对手戏角色的定妆照 (<Picture 2>)，保障双人同框锁脸一致
+      # 自动为 H3 R2V 注入同剧组对手戏角色的定妆照 (<Picture 2>)：
+      # 优先级 1：分镜显式指定的 secondary_cast_ids_json（精准锁定对手的年龄段与造型变体）
+      # 优先级 2：文本模糊匹配（兜底）
       if ctx.render_engine == "COMFYUI_MINIMAX_H3":
         proj_casts = list(
             db.execute(
@@ -335,18 +337,47 @@ class SingleWorkerGPUQueue:
             .scalars()
             .all()
         )
-        text_scope = f"{ctx.action_prompt} {ctx.dialogue_text}"
-        for other_cast in proj_casts:
-          if other_cast.id == shot.cast_id or not other_cast.actor:
+        cast_by_id = {c.id: c for c in proj_casts}
+        try:
+          explicit_sec_ids = json.loads(
+              getattr(shot, "secondary_cast_ids_json", "[]") or "[]"
+          )
+          if not isinstance(explicit_sec_ids, list):
+            explicit_sec_ids = []
+        except json.JSONDecodeError:
+          explicit_sec_ids = []
+
+        for sec_id in explicit_sec_ids:
+          sec_cast = cast_by_id.get(str(sec_id))
+          if not sec_cast or sec_cast.id == shot.cast_id or not sec_cast.actor:
             continue
-          other_portrait = other_cast.actor.portrait_path or other_cast.actor.turnaround_front_path
-          if not other_portrait:
-            continue
-          if (other_cast.role_name and other_cast.role_name in text_scope) or (
-              other_cast.actor.stage_name and other_cast.actor.stage_name in text_scope
-          ):
-            ctx.extra_reference_images.append(other_portrait)
+          sec_ref = (
+              sec_cast.outfit_ref_image_path
+              or sec_cast.actor.portrait_path
+              or sec_cast.actor.turnaround_front_path
+          )
+          if sec_ref and sec_ref not in ctx.extra_reference_images:
+            ctx.extra_reference_images.append(sec_ref)
             break
+
+        if not ctx.extra_reference_images:
+          text_scope = f"{ctx.action_prompt} {ctx.dialogue_text}"
+          for other_cast in proj_casts:
+            if other_cast.id == shot.cast_id or not other_cast.actor:
+              continue
+            other_portrait = (
+                other_cast.outfit_ref_image_path
+                or other_cast.actor.portrait_path
+                or other_cast.actor.turnaround_front_path
+            )
+            if not other_portrait:
+              continue
+            if (other_cast.role_name and other_cast.role_name in text_scope) or (
+                other_cast.actor.stage_name
+                and other_cast.actor.stage_name in text_scope
+            ):
+              ctx.extra_reference_images.append(other_portrait)
+              break
 
     async def progress_cb(pct: int, msg: str) -> None:
       await self._update_task_progress(task_id, progress=pct, message=msg)

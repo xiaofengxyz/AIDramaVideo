@@ -142,6 +142,86 @@ class CommercialFFmpegComposer:
     output_ass_path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
     return output_ass_path
 
+  @staticmethod
+  def build_combat_vfx_filter(
+      vfx_preset: str,
+      duration_sec: float,
+      impact_time_sec: float = 0.0,
+  ) -> str:
+    """构建纯本地 FFmpeg 电影级打斗打击感滤镜链（屏震 + 黑白冲击帧 + 高光脉冲 + 锐化）。
+
+    严格使用枚举白名单与数值钳制，杜绝任何滤镜表达式注入风险。
+    """
+    preset = (vfx_preset or "NONE").strip().upper()
+    if preset not in (
+        "IMPACT_LIGHT",
+        "IMPACT_HEAVY",
+        "ULTIMATE_FLASH",
+        "SPEED_SLASH",
+    ):
+      return ""
+
+    dur = max(1.0, min(6.0, float(duration_sec)))
+    t0 = (
+        max(0.15, min(dur - 0.15, float(impact_time_sec)))
+        if impact_time_sec and impact_time_sec > 0.0
+        else round(dur * 0.55, 3)
+    )
+    w = settings.target_width
+    h = settings.target_height
+
+    if preset == "IMPACT_LIGHT":
+      # 普攻命中：0.18s 轻微屏震 + 瞬时高对比微闪
+      t1 = round(min(dur, t0 + 0.18), 3)
+      shake_px = 14
+      return (
+          f"scale={w + shake_px * 2}:{h + shake_px * 2}:force_original_aspect_ratio=increase,"
+          f"crop={w}:{h}:"
+          f"x='(in_w-out_w)/2+if(between(t,{t0},{t1}),{shake_px}*sin(t*130),0)':"
+          f"y='(in_h-out_h)/2+if(between(t,{t0},{t1}),{shake_px}*cos(t*150),0)',"
+          f"eq=contrast=1.18:brightness=0.06:enable='between(t,{t0},{round(t0 + 0.08, 3)})'"
+      )
+
+    if preset == "IMPACT_HEAVY":
+      # 重击破防：0.28s 强屏震 + 瞬时高反差闪光 + 锐化强化边缘冲击感
+      t1 = round(min(dur, t0 + 0.28), 3)
+      shake_px = 28
+      return (
+          f"scale={w + shake_px * 2}:{h + shake_px * 2}:force_original_aspect_ratio=increase,"
+          f"crop={w}:{h}:"
+          f"x='(in_w-out_w)/2+if(between(t,{t0},{t1}),{shake_px}*sin(t*170),0)':"
+          f"y='(in_h-out_h)/2+if(between(t,{t0},{t1}),{shake_px}*cos(t*190),0)',"
+          f"eq=contrast=1.45:brightness=0.14:saturation=1.25:enable='between(t,{t0},{round(t0 + 0.10, 3)})',"
+          f"unsharp=5:5:1.1:5:5:0.0:enable='between(t,{t0},{t1})'"
+      )
+
+    if preset == "ULTIMATE_FLASH":
+      # 终结技/大招：2 帧（~0.07s）极高反差黑白冲击帧 + 0.36s 强屏震 + 高饱和高光余波
+      t_bw_end = round(min(dur, t0 + 0.07), 3)
+      t1 = round(min(dur, t0 + 0.36), 3)
+      shake_px = 36
+      return (
+          f"scale={w + shake_px * 2}:{h + shake_px * 2}:force_original_aspect_ratio=increase,"
+          f"crop={w}:{h}:"
+          f"x='(in_w-out_w)/2+if(between(t,{t0},{t1}),{shake_px}*sin(t*195),0)':"
+          f"y='(in_h-out_h)/2+if(between(t,{t0},{t1}),{shake_px}*cos(t*215),0)',"
+          f"hue=s=0:enable='between(t,{t0},{t_bw_end})',"
+          f"eq=contrast=2.2:brightness=0.22:enable='between(t,{t0},{t_bw_end})',"
+          f"eq=contrast=1.25:saturation=1.35:enable='between(t,{t_bw_end},{t1})'"
+      )
+
+    # SPEED_SLASH：高速斩击（强边缘锐化 + 0.20s 横向高频震动 + 瞬间刀光提亮）
+    t1 = round(min(dur, t0 + 0.20), 3)
+    shake_px = 22
+    return (
+        f"scale={w + shake_px * 2}:{h + shake_px * 2}:force_original_aspect_ratio=increase,"
+        f"crop={w}:{h}:"
+        f"x='(in_w-out_w)/2+if(between(t,{t0},{t1}),{shake_px}*sin(t*220),0)':"
+        f"y='(in_h-out_h)/2+if(between(t,{t0},{t1}),6*cos(t*180),0)',"
+        f"unsharp=7:7:1.4:5:5:0.0,"
+        f"eq=contrast=1.35:brightness=0.16:enable='between(t,{t0},{round(t0 + 0.07, 3)})'"
+    )
+
   def build_clip_trim_command(
       self,
       input_video: Path,
@@ -150,88 +230,112 @@ class CommercialFFmpegComposer:
       max_duration_sec: float,
       trim_head_sec: float = 0.08,
       has_audio: bool = False,
+      vfx_preset: str = "NONE",
+      vfx_impact_time_sec: float = 0.0,
+      sfx_audio_path: Optional[Path] = None,
   ) -> List[str]:
-    """构建单镜头去废帧、强节奏时长约束与 1080x1920 30fps 归一化 FFmpeg 命令。
+    """构建单镜头去废帧、强节奏时长约束、本地打斗 VFX 后期滤镜、SFX 毫秒级卡点混音与 1080x1920 30fps 归一化命令。
 
     当源片段自带 MiniMax H3 原生对白与口型同步音轨时（`has_audio=True`），
     完整保留并统一转码为 `AAC 48kHz 立体声`；无音轨片段则补齐静音轨保证 concat 音画同步。
+    当提供 `sfx_audio_path` 时，按命中时刻（`vfx_impact_time_sec` 或默认 55% 处）使用 `adelay`
+    毫秒级精准对齐并混入当前镜头音轨，保证音效与黑白冲击帧/屏震 100% 同步。
     """
     clamped_duration = max(1.0, min(6.0, float(max_duration_sec)))
-    vf = (
+    base_vf = (
         f"scale={settings.target_width}:{settings.target_height}:"
         "force_original_aspect_ratio=increase,"
         f"crop={settings.target_width}:{settings.target_height},"
         f"fps={settings.target_fps},setsar=1"
     )
-    if has_audio:
-      return [
-          settings.ffmpeg_executable,
-          "-y",
-          "-ss",
-          f"{trim_head_sec:.3f}",
-          "-i",
-          str(input_video.resolve()),
-          "-t",
-          f"{clamped_duration:.3f}",
-          "-vf",
-          vf,
-          "-c:v",
-          "libx264",
-          "-preset",
-          "fast",
-          "-crf",
-          "18",
-          "-pix_fmt",
-          "yuv420p",
-          "-c:a",
-          "aac",
-          "-ar",
-          "48000",
-          "-ac",
-          "2",
-          "-b:a",
-          "192k",
-          str(output_video.resolve()),
-      ]
+    vfx_chain = self.build_combat_vfx_filter(
+        vfx_preset=vfx_preset,
+        duration_sec=clamped_duration,
+        impact_time_sec=vfx_impact_time_sec,
+    )
+    vf = f"{base_vf},{vfx_chain}" if vfx_chain else base_vf
 
-    return [
+    # 计算 SFX 卡点延迟毫秒数（与打斗冲击帧/屏震触发时刻保持完全一致）
+    has_sfx = bool(sfx_audio_path and sfx_audio_path.exists())
+    impact_sec = (
+        max(0.0, min(clamped_duration - 0.1, float(vfx_impact_time_sec)))
+        if vfx_impact_time_sec and vfx_impact_time_sec > 0.0
+        else (
+            round(clamped_duration * 0.55, 3)
+            if (vfx_preset or "NONE").upper() != "NONE"
+            else 0.0
+        )
+    )
+    impact_ms = max(0, int(round(impact_sec * 1000)))
+
+    cmd: List[str] = [
         settings.ffmpeg_executable,
         "-y",
         "-ss",
         f"{trim_head_sec:.3f}",
         "-i",
         str(input_video.resolve()),
-        "-f",
-        "lavfi",
-        "-i",
-        "anullsrc=r=48000:cl=stereo",
-        "-t",
-        f"{clamped_duration:.3f}",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-vf",
-        vf,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        "-b:a",
-        "192k",
-        "-shortest",
-        str(output_video.resolve()),
     ]
+
+    if has_audio and has_sfx and sfx_audio_path is not None:
+      cmd.extend(["-i", str(sfx_audio_path.resolve())])
+      af = (
+          f"[0:a]aresample=48000,aformat=channel_layouts=stereo[base];"
+          f"[1:a]aresample=48000,aformat=channel_layouts=stereo,"
+          f"adelay={impact_ms}|{impact_ms},volume=1.15[sfx];"
+          f"[base][sfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+      )
+      cmd.extend([
+          "-t", f"{clamped_duration:.3f}",
+          "-filter_complex", af,
+          "-map", "0:v:0",
+          "-map", "[aout]",
+          "-vf", vf,
+      ])
+    elif (not has_audio) and has_sfx and sfx_audio_path is not None:
+      cmd.extend([
+          "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+          "-i", str(sfx_audio_path.resolve()),
+      ])
+      af = (
+          f"[2:a]aresample=48000,aformat=channel_layouts=stereo,"
+          f"adelay={impact_ms}|{impact_ms},volume=1.15[sfx];"
+          f"[1:a][sfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+      )
+      cmd.extend([
+          "-t", f"{clamped_duration:.3f}",
+          "-filter_complex", af,
+          "-map", "0:v:0",
+          "-map", "[aout]",
+          "-vf", vf,
+      ])
+    elif has_audio:
+      cmd.extend([
+          "-t", f"{clamped_duration:.3f}",
+          "-vf", vf,
+      ])
+    else:
+      cmd.extend([
+          "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+          "-t", f"{clamped_duration:.3f}",
+          "-map", "0:v:0",
+          "-map", "1:a:0",
+          "-vf", vf,
+          "-shortest",
+      ])
+
+    cmd.extend([
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-ar", "48000",
+        "-ac", "2",
+        "-b:a", "192k",
+        str(output_video.resolve()),
+    ])
+    return cmd
 
   def build_master_compose_command(
       self,
@@ -455,12 +559,24 @@ class CommercialFFmpegComposer:
       clip_has_audio = await self._has_audio_stream(src_path)
       # H3 原生口型视频不裁剪片头，避免切掉首字发音
       trim_head = 0.0 if (clip_has_audio or not trim_silence) else 0.08
+      shot_vfx = getattr(shot, "vfx_preset", "NONE") or "NONE"
+      shot_impact = float(getattr(shot, "vfx_impact_time_sec", 0.0) or 0.0)
+      sfx_rel = shot.sfx_path or ""
+      if not sfx_rel and shot_vfx != "NONE":
+        from app.postprod.combat_assets import resolve_default_sfx_for_preset
+
+        sfx_rel = resolve_default_sfx_for_preset(shot_vfx)
+      sfx_path = resolve_safe_path(sfx_rel) if sfx_rel else None
+
       trim_cmd = self.build_clip_trim_command(
           input_video=src_path,
           output_video=norm_path,
           max_duration_sec=shot.max_duration_sec,
           trim_head_sec=trim_head,
           has_audio=clip_has_audio,
+          vfx_preset=shot_vfx,
+          vfx_impact_time_sec=shot_impact,
+          sfx_audio_path=sfx_path,
       )
       await self._run_ffmpeg(trim_cmd)
       actual_dur = await self._probe_duration(
@@ -471,9 +587,6 @@ class CommercialFFmpegComposer:
           resolve_safe_path(shot.audio_tts_path)
           if shot.audio_tts_path
           else None
-      )
-      sfx_path = (
-          resolve_safe_path(shot.sfx_path) if shot.sfx_path else None
       )
       prepared_clips.append(
           PreparedClip(

@@ -14,6 +14,14 @@ RenderEngineType = Literal[
     "COMFYUI_LIVEPORTRAIT",
 ]
 
+VfxPresetType = Literal[
+    "NONE",
+    "IMPACT_LIGHT",
+    "IMPACT_HEAVY",
+    "ULTIMATE_FLASH",
+    "SPEED_SLASH",
+]
+
 TtsProviderType = Literal[
     "cosyvoice2",
     "fish_speech",
@@ -136,11 +144,38 @@ class ProjectOut(BaseModel):
   created_at: datetime
 
 
+class ProjectCharacterCreate(BaseModel):
+  """创建剧内逻辑角色（贯通多年龄段与多服装造型的主身份）。"""
+
+  canonical_name: str = Field(..., min_length=1, max_length=100)
+  bio: str = Field(default="")
+  is_lead: bool = Field(default=False)
+
+
+class ProjectCharacterOut(BaseModel):
+  """剧内逻辑角色响应模型（含旗下所有年龄/服装变体）。"""
+
+  model_config = ConfigDict(from_attributes=True)
+
+  id: str
+  project_id: str
+  canonical_name: str
+  bio: str
+  is_lead: bool
+  created_at: datetime
+  variants: List["ProjectActorCastOut"] = Field(default_factory=list)
+
+
 class ProjectActorCastCreate(BaseModel):
-  """将全局演员绑定到具体短剧并配置换装覆写。"""
+  """将全局演员绑定到具体短剧的特定年龄段/服装造型变体。"""
 
   actor_id: str
   role_name: str = Field(..., min_length=1, max_length=100)
+  character_id: Optional[str] = None
+  age_stage: str = Field(default="默认", max_length=32)
+  outfit_name: str = Field(default="常服", max_length=64)
+  voice_override_id: str = Field(default="", max_length=128)
+  is_default_variant: bool = Field(default=True)
   role_description: str = Field(default="")
   outfit_override_prompt: str = Field(default="")
   outfit_ref_image_path: str = Field(default="")
@@ -149,15 +184,36 @@ class ProjectActorCastCreate(BaseModel):
   is_lead: bool = Field(default=False)
 
 
+class ProjectActorCastUpdate(BaseModel):
+  """局部更新角色年龄段/服装造型变体（含更换演员、换装、覆写音色）。"""
+
+  actor_id: Optional[str] = None
+  age_stage: Optional[str] = Field(default=None, max_length=32)
+  outfit_name: Optional[str] = Field(default=None, max_length=64)
+  voice_override_id: Optional[str] = Field(default=None, max_length=128)
+  is_default_variant: Optional[bool] = None
+  role_description: Optional[str] = None
+  outfit_override_prompt: Optional[str] = None
+  outfit_ref_image_path: Optional[str] = None
+  hair_ref_image_path: Optional[str] = None
+  material_override_json: Optional[str] = None
+  is_lead: Optional[bool] = None
+
+
 class ProjectActorCastOut(BaseModel):
-  """项目选角映射响应模型（附带关联的全局演员详情）。"""
+  """项目选角造型变体响应模型（附带关联的全局演员详情）。"""
 
   model_config = ConfigDict(from_attributes=True)
 
   id: str
   project_id: str
+  character_id: Optional[str] = None
   actor_id: str
   role_name: str
+  age_stage: str = "默认"
+  outfit_name: str = "常服"
+  voice_override_id: str = ""
+  is_default_variant: bool = True
   role_description: str
   outfit_override_prompt: str
   outfit_ref_image_path: str
@@ -196,7 +252,10 @@ class ShotCreate(BaseModel):
 
   sequence_order: int = Field(..., ge=1)
   cast_id: Optional[str] = None
+  secondary_cast_ids_json: str = Field(default="[]")
   render_engine: RenderEngineType = Field(default="BLENDER_EEVEE")
+  vfx_preset: VfxPresetType = Field(default="NONE")
+  vfx_impact_time_sec: float = Field(default=0.0, ge=0.0, le=6.0)
   is_golden_3s: bool = Field(default=False)
   chain_from_prev: bool = Field(default=False)
   dialogue_text: str = Field(default="")
@@ -210,10 +269,13 @@ class ShotCreate(BaseModel):
 
 
 class ShotUpdate(BaseModel):
-  """更新分镜配置（如切换演员、切换渲染引擎、调整时长）。"""
+  """更新分镜配置（如切换演员变体、同框对手、切换渲染引擎、配置打斗特效预设）。"""
 
   cast_id: Optional[str] = None
+  secondary_cast_ids_json: Optional[str] = None
   render_engine: Optional[RenderEngineType] = None
+  vfx_preset: Optional[VfxPresetType] = None
+  vfx_impact_time_sec: Optional[float] = Field(default=None, ge=0.0, le=6.0)
   is_golden_3s: Optional[bool] = None
   chain_from_prev: Optional[bool] = None
   dialogue_text: Optional[str] = None
@@ -227,7 +289,7 @@ class ShotUpdate(BaseModel):
 
 
 class ShotOut(BaseModel):
-  """分镜响应模型（包含自动注入的演员上下文摘要）。"""
+  """分镜响应模型（包含自动注入的演员上下文摘要与特效预设）。"""
 
   model_config = ConfigDict(from_attributes=True)
 
@@ -235,7 +297,10 @@ class ShotOut(BaseModel):
   episode_id: str
   sequence_order: int
   cast_id: Optional[str]
+  secondary_cast_ids_json: str = "[]"
   render_engine: str
+  vfx_preset: str = "NONE"
+  vfx_impact_time_sec: float = 0.0
   is_golden_3s: bool
   chain_from_prev: bool = False
   dialogue_text: str

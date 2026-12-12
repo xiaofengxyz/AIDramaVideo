@@ -6,6 +6,13 @@ export type RenderEngine =
   | 'COMFYUI_MINIMAX_H3'
   | 'COMFYUI_LIVEPORTRAIT';
 
+export type VfxPreset =
+  | 'NONE'
+  | 'IMPACT_LIGHT'
+  | 'IMPACT_HEAVY'
+  | 'ULTIMATE_FLASH'
+  | 'SPEED_SLASH';
+
 export type TtsProvider =
   | 'cosyvoice2'
   | 'fish_speech'
@@ -51,11 +58,26 @@ export interface Project {
   created_at: string;
 }
 
+export interface ProjectCharacter {
+  id: string;
+  project_id: string;
+  canonical_name: string;
+  bio: string;
+  is_lead: boolean;
+  created_at: string;
+  variants: ProjectActorCast[];
+}
+
 export interface ProjectActorCast {
   id: string;
   project_id: string;
+  character_id?: string | null;
   actor_id: string;
   role_name: string;
+  age_stage?: string;
+  outfit_name?: string;
+  voice_override_id?: string;
+  is_default_variant?: boolean;
   role_description: string;
   outfit_override_prompt: string;
   outfit_ref_image_path: string;
@@ -81,7 +103,10 @@ export interface Shot {
   episode_id: string;
   sequence_order: number;
   cast_id: string | null;
+  secondary_cast_ids_json?: string;
   render_engine: RenderEngine;
+  vfx_preset?: VfxPreset;
+  vfx_impact_time_sec?: number;
   is_golden_3s: boolean;
   chain_from_prev?: boolean;
   dialogue_text: string;

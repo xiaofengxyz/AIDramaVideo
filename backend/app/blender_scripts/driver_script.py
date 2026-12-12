@@ -273,6 +273,99 @@ def _setup_camera_animation(
   cam_obj.keyframe_insert(data_path="rotation_euler", frame=end_frame)
 
 
+def _setup_combat_vfx_geometry(
+    scene: "bpy.types.Scene", cfg: dict
+) -> int:
+  """根据打斗特效预设生成 3D 空间透视特效（剑气弧光 + 地面冲击波环 + 命中爆闪光源）。
+
+  所有特效均为真实 3D 几何体与实时光源，可直接照亮地面与角色，彻底消除二维贴纸感。
+  返回命中爆发关键帧号（供 KEYFRAME 模式定格导出最炫一帧）。
+  """
+  preset = str(cfg.get("vfx_preset") or "NONE").upper()
+  if preset == "NONE":
+    return 1
+
+  fps = int(scene.render.fps or 30)
+  total_frames = max(1, int(scene.frame_end))
+  impact_sec = float(cfg.get("vfx_impact_time_sec") or 0.0)
+  impact_frame = (
+      int(round(impact_sec * fps))
+      if impact_sec > 0.0
+      else max(2, int(round(total_frames * 0.55)))
+  )
+  impact_frame = max(2, min(total_frames - 1, impact_frame))
+
+  # 按特效档位配置能量主色与爆发强度
+  palette = {
+      "IMPACT_LIGHT": ((1.0, 0.72, 0.25, 1.0), 14.0, 600.0),
+      "IMPACT_HEAVY": ((1.0, 0.35, 0.08, 1.0), 26.0, 1400.0),
+      "ULTIMATE_FLASH": ((0.25, 0.85, 1.0, 1.0), 42.0, 2600.0),
+      "SPEED_SLASH": ((0.92, 0.96, 1.0, 1.0), 30.0, 1600.0),
+  }
+  color_rgba, emit_strength, flash_energy = palette.get(
+      preset, ((1.0, 0.6, 0.2, 1.0), 18.0, 900.0)
+  )
+
+  # 1. 创建自发光能量材质
+  vfx_mat = bpy.data.materials.new(name=f"CombatVFXMat_{preset}")
+  vfx_mat.use_nodes = True
+  nt = vfx_mat.node_tree
+  nt.nodes.clear()
+  out_node = nt.nodes.new("ShaderNodeOutputMaterial")
+  emit_node = nt.nodes.new("ShaderNodeEmission")
+  emit_node.inputs["Color"].default_value = color_rgba
+  emit_node.inputs["Strength"].default_value = emit_strength
+  nt.links.new(emit_node.outputs["Emission"], out_node.inputs["Surface"])
+
+  # 2. 地面扩散冲击波环（Shockwave Ring）
+  bpy.ops.mesh.primitive_torus_add(
+      major_radius=0.35,
+      minor_radius=0.035,
+      location=(0.0, 0.0, 0.08),
+  )
+  ring = bpy.context.active_object
+  ring.name = "CombatShockwaveRing"
+  ring.data.materials.append(vfx_mat)
+  ring.scale = (0.01, 0.01, 0.01)
+  ring.keyframe_insert(data_path="scale", frame=max(1, impact_frame - 1))
+  ring.scale = (1.2, 1.2, 0.6)
+  ring.keyframe_insert(data_path="scale", frame=impact_frame + 2)
+  ring.scale = (4.8, 4.8, 0.05)
+  ring.keyframe_insert(data_path="scale", frame=min(total_frames, impact_frame + 12))
+
+  # 3. 空间斩击弧光（Slash Arc）
+  if preset in ("SPEED_SLASH", "ULTIMATE_FLASH", "IMPACT_HEAVY"):
+    bpy.ops.mesh.primitive_torus_add(
+        major_radius=1.15,
+        minor_radius=0.025,
+        location=(0.0, -0.25, 1.18),
+        rotation=(math.radians(65), math.radians(-22), math.radians(15)),
+    )
+    arc = bpy.context.active_object
+    arc.name = "CombatSlashArc"
+    arc.data.materials.append(vfx_mat)
+    arc.scale = (0.01, 0.01, 0.01)
+    arc.keyframe_insert(data_path="scale", frame=max(1, impact_frame - 2))
+    arc.scale = (1.35, 1.35, 0.25)
+    arc.keyframe_insert(data_path="scale", frame=impact_frame)
+    arc.scale = (0.01, 0.01, 0.01)
+    arc.keyframe_insert(data_path="scale", frame=min(total_frames, impact_frame + 6))
+
+  # 4. 命中瞬间高能环境爆闪光源（实时照亮角色与地面反光）
+  flash_data = bpy.data.lights.new(name="CombatImpactFlash", type="POINT")
+  flash_data.color = color_rgba[:3]
+  flash_data.energy = 0.0
+  flash_obj = bpy.data.objects.new(name="CombatImpactFlash", object_data=flash_data)
+  bpy.context.collection.objects.link(flash_obj)
+  flash_obj.location = (0.0, -0.6, 1.15)
+  flash_data.keyframe_insert(data_path="energy", frame=max(1, impact_frame - 1))
+  flash_data.energy = flash_energy
+  flash_data.keyframe_insert(data_path="energy", frame=impact_frame)
+  flash_data.energy = 0.0
+  flash_data.keyframe_insert(data_path="energy", frame=min(total_frames, impact_frame + 5))
+  return impact_frame
+
+
 def main() -> None:
   """无头驱动脚本主入口。"""
   cfg_path = _parse_config_path()
@@ -286,10 +379,11 @@ def main() -> None:
   _load_actor_model(cfg)
   actor_objs = [o for o in bpy.data.objects if o not in before_actor]
   _setup_camera_animation(scene, cfg, actor_objs)
+  impact_frame = _setup_combat_vfx_geometry(scene, cfg)
 
   render_mode = str(cfg.get("render_mode", "VIDEO")).upper()
   if render_mode == "KEYFRAME":
-    scene.frame_set(1)
+    scene.frame_set(impact_frame)
     bpy.ops.render.render(write_still=True)
   else:
     bpy.ops.render.render(animation=True)

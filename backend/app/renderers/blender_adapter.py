@@ -90,6 +90,8 @@ class BlenderHeadlessAdapter(VideoRenderAdapter):
         "model_3d_format": ctx.model_3d_format,
         "bvh_motion_path": resolved_bvh,
         "camera_preset": ctx.camera_preset,
+        "vfx_preset": ctx.vfx_preset,
+        "vfx_impact_time_sec": ctx.vfx_impact_time_sec,
         "material_overrides": ctx.material_overrides,
         "use_toon_shader": True,
         "dialogue_text": ctx.dialogue_text,
@@ -143,3 +145,64 @@ class BlenderHeadlessAdapter(VideoRenderAdapter):
         engine_used="BLENDER_EEVEE",
         metadata={"resolution": "1080x1920", "fps": settings.target_fps},
     )
+
+  async def render_vfx_keyframe(self, ctx: ShotRenderContext) -> str:
+    """无头渲染单帧 3D 动作 + 剑气/冲击波首帧 PNG，供 MiniMax-H3 FL2VA 图生视频锁定构图。"""
+    out_dir = settings.asset_dir / "keyframes" / ctx.episode_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output_png = out_dir / f"shot_{ctx.sequence_order:03d}_rev{ctx.revision}_vfx_3d.png"
+
+    resolved_3d = (
+        str(resolve_safe_path(ctx.model_3d_path)) if ctx.model_3d_path else ""
+    )
+    resolved_bvh = (
+        str(resolve_safe_path(ctx.bvh_motion_path)) if ctx.bvh_motion_path else ""
+    )
+
+    driver_config = {
+        "shot_id": ctx.shot_id,
+        "output_path": str(output_png.resolve()),
+        "render_mode": "KEYFRAME",
+        "width": settings.comfy_low_res_width,
+        "height": 864,
+        "fps": settings.target_fps,
+        "duration_sec": ctx.max_duration_sec,
+        "model_3d_path": resolved_3d,
+        "model_3d_format": ctx.model_3d_format,
+        "bvh_motion_path": resolved_bvh,
+        "camera_preset": ctx.camera_preset,
+        "vfx_preset": ctx.vfx_preset or "IMPACT_HEAVY",
+        "vfx_impact_time_sec": ctx.vfx_impact_time_sec,
+        "material_overrides": ctx.material_overrides,
+        "use_toon_shader": True,
+        "dialogue_text": ctx.dialogue_text,
+    }
+
+    config_path = (
+        settings.temp_dir / f"blender_kf_{ctx.shot_id}_rev{ctx.revision}.json"
+    )
+    config_path.write_text(
+        json.dumps(driver_config, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    cmd = self.build_command(
+        config_json_path=config_path,
+        template_blend=settings.blender_default_template or None,
+    )
+    logger.info("执行 Blender 3D 特效首帧渲染命令: %s", " ".join(cmd))
+    completed = await asyncio.to_thread(
+        subprocess.run,
+        cmd,
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    if completed.returncode != 0 or not output_png.exists():
+      err_tail = (completed.stderr or completed.stdout or "")[-1200:]
+      raise RuntimeError(
+          f"Blender 3D 特效首帧渲染失败 (exit={completed.returncode}): {err_tail}"
+      )
+    return output_png.relative_to(settings.data_dir).as_posix()

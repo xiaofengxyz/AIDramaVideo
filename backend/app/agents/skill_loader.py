@@ -25,7 +25,55 @@ TOONFLOW_TEAMS_ROOT = (
     WORKSPACE_ROOT / "third_party" / "Toonflow-app" / "packages" / "teams"
 )
 LAOLI_SKILLS_ROOT = WORKSPACE_ROOT / "third_party" / "manju-laoli-skill"
+DRAMA_SKILLS_ROOT = WORKSPACE_ROOT / "third_party" / "drama-skills"
 CUSTOM_SKILLS_ROOT = WORKSPACE_ROOT / "backend" / "skills"
+
+# 打斗/法术/高燃动作关键词（用于自动触发武戏与特效 Skill 注入）
+COMBAT_SIGNAL_KEYWORDS = (
+    "打斗", "交手", "挥剑", "剑气", "刀光", "出拳", "格挡", "反杀", "重击",
+    "大招", "终结技", "剑阵", "法阵", "法相", "法术", "对轰", "爆裂", "冲击波",
+    "突围", "厮杀", "血战", "激战", "搏杀", "暗杀", "枪战", "斩击", "轰飞",
+)
+
+
+# 专项情节 Skill 按需触发信号词映射（避免无关情节占用 Token）
+PLOT_SKILL_SIGNALS: Dict[str, tuple[str, ...]] = {
+    "transform-and-forms.md": (
+        "变身", "妖化", "魔化", "兽化", "法相", "显圣", "铠甲合体",
+        "化形", "真身", "黑翼", "九尾", "易容", "形态",
+    ),
+    "drama-life-events.md": (
+        "怀孕", "有孕", "身孕", "显怀", "孕期", "产检", "诊脉", "生产",
+        "分娩", "产房", "流产", "验孕", "扇巴掌", "耳光", "巴掌", "急救",
+    ),
+    "timejump-and-flashback.md": (
+        "回忆", "十年前", "十年后", "数年后", "多年后", "长大后", "童年",
+        "少年时", "幼年", "重生", "穿越", "前世", "回到过去",
+    ),
+}
+
+
+def detect_combat_scene(text: str) -> bool:
+  """检测小说片段或分镜文本是否包含显著打斗/特效信号词。"""
+  raw = (text or "").strip()
+  if not raw:
+    return False
+  hits = sum(1 for kw in COMBAT_SIGNAL_KEYWORDS if kw in raw)
+  return hits >= 2 or any(
+      strong in raw for strong in ("大招", "剑阵", "法相", "对轰", "激战", "厮杀")
+  )
+
+
+def detect_plot_skill_files(text: str) -> List[str]:
+  """根据小说原文自动识别需要按需挂载的专项情节 Skill 文件名列表。"""
+  raw = (text or "").strip()
+  if not raw:
+    return []
+  matched: List[str] = []
+  for filename, keywords in PLOT_SKILL_SIGNALS.items():
+    if any(kw in raw for kw in keywords):
+      matched.append(filename)
+  return matched
 
 
 @dataclass
@@ -65,6 +113,7 @@ STYLE_PROFILES: Dict[str, SkillProfile] = {
         ],
         laoli_extra_relpaths=[
             "sd-combat-engine/SKILL.md",
+            "sd-combat-engine/references/vfx-rendering-mandate.md",
         ],
     ),
     "modern_romance": SkillProfile(
@@ -109,7 +158,8 @@ STYLE_PROFILES: Dict[str, SkillProfile] = {
             "workflow/references/sop/shortDrama/portraitDrama.md",
         ],
         laoli_extra_relpaths=[
-            "sd-combat-engine/SKILL.md",
+            "sd-xuanhuan-engine/SKILL.md",
+            "sd-combat-engine/references/vfx-rendering-mandate.md",
         ],
     ),
     "realistic_historical": SkillProfile(
@@ -133,6 +183,7 @@ STYLE_PROFILES: Dict[str, SkillProfile] = {
         ],
         laoli_extra_relpaths=[
             "sd-real-engine/SKILL.md",
+            "sd-combat-engine/references/combat-rhythm-and-load-guardrails.md",
         ],
     ),
 }
@@ -172,12 +223,14 @@ def list_discovered_skills() -> Dict[str, List[str]]:
       "toonflow_skills": [],
       "toonflow_teams": [],
       "manju_laoli_skills": [],
+      "drama_skills": [],
       "custom_skills": [],
   }
   for key, root in (
       ("toonflow_skills", TOONFLOW_SKILLS_ROOT),
       ("toonflow_teams", TOONFLOW_TEAMS_ROOT),
       ("manju_laoli_skills", LAOLI_SKILLS_ROOT),
+      ("drama_skills", DRAMA_SKILLS_ROOT),
       ("custom_skills", CUSTOM_SKILLS_ROOT),
   ):
     if root.exists():
@@ -192,7 +245,9 @@ def assemble_stage_skills(
     stage: str,
     genre: str = "",
     *,
-    max_total_chars: int = 9500,
+    is_combat: bool = False,
+    story_text: str = "",
+    max_total_chars: int = 12500,
 ) -> Dict[str, object]:
   """按生产阶段与项目题材动态装配外部成熟 Skill 内容。
 
@@ -273,10 +328,30 @@ def assemble_stage_skills(
       candidates.append(
           (f"toonflow/{rel}", TOONFLOW_SKILLS_ROOT / rel, 1600)
       )
-    for rel in profile.laoli_extra_relpaths[:1]:
+    for rel in profile.laoli_extra_relpaths[:2]:
       candidates.append(
-          (f"manju-laoli/{rel}", LAOLI_SKILLS_ROOT / rel, 1200)
+          (f"manju-laoli/{rel}", LAOLI_SKILLS_ROOT / rel, 1400)
       )
+    # 命中高燃打斗/法术戏时，动态注入武戏八阶段运镜与冲击帧/战斗负面词规范
+    if is_combat:
+      candidates.extend([
+          (
+              "manju-laoli/wenxi-wuxi-storyboard-logic",
+              LAOLI_SKILLS_ROOT
+              / "short-drama-director"
+              / "references"
+              / "wenxi-wuxi-storyboard-logic.md",
+              1600,
+          ),
+          (
+              "manju-laoli/impact-frame-and-banlist",
+              LAOLI_SKILLS_ROOT
+              / "sd-combat-engine"
+              / "references"
+              / "impact-frame-and-banlist.md",
+              1400,
+          ),
+      ])
   elif stage == "qc_review":
     candidates.extend([
         (
@@ -299,10 +374,15 @@ def assemble_stage_skills(
         ),
     ])
 
-  # 同时自动挂载用户放入 backend/skills/ 目录的自定义风格 Skill
+  # 自动挂载 backend/skills/：内置专项情节 Skill 按剧情信号词按需路由，其余自定义 Skill 默认挂载
   if CUSTOM_SKILLS_ROOT.exists():
+    matched_plot_files = set(detect_plot_skill_files(story_text))
     for custom_md in sorted(CUSTOM_SKILLS_ROOT.glob("*.md")):
-      candidates.append((f"custom/{custom_md.name}", custom_md, 1500))
+      if custom_md.name in PLOT_SKILL_SIGNALS:
+        if custom_md.name in matched_plot_files:
+          candidates.append((f"plot-skill/{custom_md.name}", custom_md, 1600))
+      else:
+        candidates.append((f"custom/{custom_md.name}", custom_md, 1500))
 
   loaded_files: List[str] = []
   sections: List[str] = []

@@ -6,6 +6,7 @@ import type {
   GPUWorkerNode,
   Project,
   ProjectActorCast,
+  ProjectCharacter,
   RenderEngine,
   RenderTask,
   Shot,
@@ -80,12 +81,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  listCharacters: (projectId: string) =>
+    request<ProjectCharacter[]>(`/api/projects/${projectId}/characters`),
   listCasts: (projectId: string) =>
     request<ProjectActorCast[]>(`/api/projects/${projectId}/casts`),
   bindCast: (projectId: string, payload: Partial<ProjectActorCast>) =>
     request<ProjectActorCast>(`/api/projects/${projectId}/casts`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  updateCast: (
+    projectId: string,
+    castId: string,
+    payload: Partial<ProjectActorCast>,
+  ) =>
+    request<ProjectActorCast>(`/api/projects/${projectId}/casts/${castId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteCast: (projectId: string, castId: string) =>
+    request<void>(`/api/projects/${projectId}/casts/${castId}`, {
+      method: 'DELETE',
     }),
   listEpisodes: (projectId: string) =>
     request<Episode[]>(`/api/projects/${projectId}/episodes`),
@@ -108,6 +124,23 @@ export const api = {
     }),
   renderShot: (shotId: string) =>
     request<RenderTask>(`/api/projects/shots/${shotId}/render`, {
+      method: 'POST',
+    }),
+  getCombatAssetLibrary: () =>
+    request<{
+      motions: { name: string; filename: string; path: string }[];
+      sfx: { name: string; filename: string; path: string }[];
+      preset_default_sfx: Record<string, string>;
+      preset_default_bvh: Record<string, string>;
+    }>('/api/projects/assets/library'),
+  generateShotVfxKeyframe: (shotId: string) =>
+    request<{
+      shot_id: string;
+      keyframe_image_path: string;
+      vfx_preset: string;
+      bvh_motion_path: string;
+      sfx_path: string;
+    }>(`/api/projects/shots/${shotId}/generate-vfx-keyframe`, {
       method: 'POST',
     }),
   rerollShot: (

@@ -16,6 +16,29 @@ from typing import Any, Dict, List, Optional
 
 MAX_RECENT_EPISODES = 5
 
+# 跨集持久叠加状态自动识别词典（战损/伤势/孕期/中毒/束缚等）
+PERSISTENT_CONDITION_PATTERNS = (
+    ("孕晚期显怀", ("孕晚期", "临盆", "大腹便便", "隆起明显")),
+    ("孕期微显怀", ("怀孕", "有孕", "身孕", "微显怀")),
+    ("战损带血", ("染血", "血污", "血迹", "吐血", "挂彩", "破损")),
+    ("负伤绷带", ("绷带", "断臂", "刀疤", "划伤", "重伤")),
+    ("中毒虚弱", ("中毒", "面色苍白", "唇色发紫", "虚弱")),
+    ("淋雨湿身", ("淋雨", "湿透", "浑身湿漉")),
+    ("束缚镣铐", ("铁链", "镣铐", "手铐", "五花大绑")),
+)
+
+
+def extract_persistent_conditions(text: str) -> List[str]:
+  """从造型描述或分镜动作文本中提取需要跨集保留的持久状态标签。"""
+  raw = (text or "").strip()
+  if not raw:
+    return []
+  found: List[str] = []
+  for label, keywords in PERSISTENT_CONDITION_PATTERNS:
+    if any(kw in raw for kw in keywords):
+      found.append(label)
+  return found
+
 
 def default_ledger() -> Dict[str, Any]:
   """返回空的跨章连戏记忆账本结构。"""
@@ -75,14 +98,26 @@ def format_ledger_for_prompt(ledger: Optional[Dict[str, Any]]) -> str:
 
   char_states = ledger.get("character_states") or {}
   if char_states:
-    lines.append("- 【角色实时连戏状态（必须严格承接，严禁无故换装或伤势消失）】：")
+    lines.append(
+        "- 【角色实时连戏状态（按逻辑人物贯通，严禁无故换装/变脸或伤势消失；若剧情发生年龄跨越可切换对应年龄变体）】：")
     for role_name, st in list(char_states.items())[:12]:
       if isinstance(st, dict):
+        age_stage = st.get("age_stage") or "默认"
+        outfit_name = st.get("outfit_name") or "常服"
+        actor_name = st.get("actor_stage_name") or ""
         outfit = st.get("outfit_or_status") or ""
         last_ep = st.get("last_episode", "?")
         clue = st.get("last_action_clue") or ""
+        conds = st.get("persistent_conditions") or []
+        cond_tag = (
+            f"；持久状态=[{'、'.join(str(c) for c in conds[:4])}]"
+            if isinstance(conds, list) and conds
+            else ""
+        )
+        actor_tag = f"·演员={actor_name}" if actor_name else ""
         lines.append(
-            f"  * {role_name}（最近出场：第{last_ep}集）：造型/状态={outfit[:60]}；最近动向={clue[:60]}"
+            f"  * {role_name}（最近出场：第{last_ep}集 | 阶段/形态={age_stage} | 服装={outfit_name}{actor_tag}）："
+            f"造型={outfit[:60]}{cond_tag}；最近动向={clue[:60]}"
         )
       else:
         lines.append(f"  * {role_name}：{str(st)[:100]}")
@@ -150,17 +185,39 @@ def update_ledger_after_episode(
     )
   updated["episode_summaries"] = ep_list
 
-  # 2. 增量更新本集出场角色的实时连戏状态
+  # 2. 增量更新本集出场角色的实时连戏状态（按逻辑人物贯通年龄/形态、服装、演员与持久叠加态）
   char_states = updated["character_states"]
   for s in shots:
     cid = s.get("cast_id")
     if cid and cid in cast_id_to_info:
       info = cast_id_to_info[cid]
       role_name = info["role_name"]
+      prev_state = char_states.get(role_name)
+      prev_conds: List[str] = (
+          list(prev_state.get("persistent_conditions") or [])
+          if isinstance(prev_state, dict)
+          else []
+      )
+      action_str = str(s.get("action_prompt") or "")
+      outfit_str = str(info.get("outfit") or "")
+      merged_conds = list(prev_conds)
+      for cond in extract_persistent_conditions(f"{outfit_str} {action_str}"):
+        if cond not in merged_conds:
+          merged_conds.append(cond)
+      # 若剧情明确交代痊愈或分娩完成，自动清理对应旧持久态
+      if any(k in action_str for k in ("伤愈", "痊愈", "包扎好")):
+        merged_conds = [c for c in merged_conds if c not in ("战损带血", "负伤绷带", "中毒虚弱")]
+      if any(k in action_str for k in ("顺利产子", "分娩完成", "产后")):
+        merged_conds = [c for c in merged_conds if "孕" not in c]
+
       char_states[role_name] = {
           "last_episode": episode_number,
-          "outfit_or_status": info.get("outfit") or "延续前集造型",
-          "last_action_clue": str(s.get("action_prompt") or "")[:80],
+          "age_stage": info.get("age_stage") or "默认",
+          "outfit_name": info.get("outfit_name") or "常服",
+          "actor_stage_name": info.get("actor_stage_name") or "",
+          "outfit_or_status": outfit_str or "延续前集造型",
+          "persistent_conditions": merged_conds[:6],
+          "last_action_clue": action_str[:80],
       }
 
   # 3. 更新上集尾镜锚点

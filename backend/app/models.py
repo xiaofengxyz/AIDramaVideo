@@ -116,6 +116,11 @@ class Project(Base):
       DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
   )
 
+  characters: Mapped[list["ProjectCharacter"]] = relationship(
+      "ProjectCharacter",
+      back_populates="project",
+      cascade="all, delete-orphan",
+  )
   casts: Mapped[list["ProjectActorCast"]] = relationship(
       "ProjectActorCast",
       back_populates="project",
@@ -128,12 +133,14 @@ class Project(Base):
   )
 
 
-class ProjectActorCast(Base):
-  """项目-演员关联映射表（支持剧内改名、局部换装与材质覆写）。"""
+class ProjectCharacter(Base):
+  """剧内逻辑角色主表（贯通全剧跨年龄段与多套服装的身份锚点）。"""
 
-  __tablename__ = "project_actor_casts"
+  __tablename__ = "project_characters"
   __table_args__ = (
-      UniqueConstraint("project_id", "role_name", name="uq_project_role_name"),
+      UniqueConstraint(
+          "project_id", "canonical_name", name="uq_project_canonical_name"
+      ),
   )
 
   id: Mapped[str] = mapped_column(
@@ -142,12 +149,59 @@ class ProjectActorCast(Base):
   project_id: Mapped[str] = mapped_column(
       String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
   )
+  canonical_name: Mapped[str] = mapped_column(String(100), nullable=False)
+  bio: Mapped[str] = mapped_column(Text, default="")
+  is_lead: Mapped[bool] = mapped_column(Boolean, default=False)
+  created_at: Mapped[datetime] = mapped_column(
+      DateTime(timezone=True), default=_utc_now
+  )
+
+  project: Mapped["Project"] = relationship(
+      "Project", back_populates="characters"
+  )
+  variants: Mapped[list["ProjectActorCast"]] = relationship(
+      "ProjectActorCast",
+      back_populates="character",
+      cascade="all, delete-orphan",
+  )
+
+
+class ProjectActorCast(Base):
+  """项目-演员造型变体映射表（支持同角色多年龄段换演员、多服装造型与材质覆写）。"""
+
+  __tablename__ = "project_actor_casts"
+  __table_args__ = (
+      UniqueConstraint(
+          "project_id",
+          "role_name",
+          "age_stage",
+          "outfit_name",
+          name="uq_project_role_stage_outfit",
+      ),
+  )
+
+  id: Mapped[str] = mapped_column(
+      String(36), primary_key=True, default=_generate_uuid
+  )
+  project_id: Mapped[str] = mapped_column(
+      String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+  )
+  character_id: Mapped[str | None] = mapped_column(
+      String(36),
+      ForeignKey("project_characters.id", ondelete="CASCADE"),
+      nullable=True,
+      index=True,
+  )
   actor_id: Mapped[str] = mapped_column(
       String(36),
       ForeignKey("actor_assets.id", ondelete="RESTRICT"),
       nullable=False,
   )
   role_name: Mapped[str] = mapped_column(String(100), nullable=False)
+  age_stage: Mapped[str] = mapped_column(String(32), default="默认")
+  outfit_name: Mapped[str] = mapped_column(String(64), default="常服")
+  voice_override_id: Mapped[str] = mapped_column(String(128), default="")
+  is_default_variant: Mapped[bool] = mapped_column(Boolean, default=True)
   role_description: Mapped[str] = mapped_column(Text, default="")
   outfit_override_prompt: Mapped[str] = mapped_column(Text, default="")
   outfit_ref_image_path: Mapped[str] = mapped_column(String(512), default="")
@@ -159,6 +213,9 @@ class ProjectActorCast(Base):
   )
 
   project: Mapped["Project"] = relationship("Project", back_populates="casts")
+  character: Mapped["ProjectCharacter | None"] = relationship(
+      "ProjectCharacter", back_populates="variants"
+  )
   actor: Mapped["ActorAsset"] = relationship(
       "ActorAsset", back_populates="casts"
   )
@@ -221,11 +278,17 @@ class Shot(Base):
       ForeignKey("project_actor_casts.id", ondelete="SET NULL"),
       nullable=True,
   )
+  # 同框对手/配角变体 ID 列表（JSON 数组），用于双人打斗 R2V 精准锁脸不串年龄
+  secondary_cast_ids_json: Mapped[str] = mapped_column(Text, default="[]")
 
   # 混合渲染引擎路由: BLENDER_EEVEE / COMFYUI_WAN_I2V / COMFYUI_MINIMAX_H3 / COMFYUI_LIVEPORTRAIT
   render_engine: Mapped[str] = mapped_column(
       String(32), default="BLENDER_EEVEE"
   )
+  # 本地打斗与特技后期预设: NONE / IMPACT_LIGHT / IMPACT_HEAVY / ULTIMATE_FLASH / SPEED_SLASH
+  vfx_preset: Mapped[str] = mapped_column(String(32), default="NONE")
+  # 命中/爆发触发时刻（秒，0.0 表示自动取片段中后段 55% 处触发）
+  vfx_impact_time_sec: Mapped[float] = mapped_column(Float, default=0.0)
   is_golden_3s: Mapped[bool] = mapped_column(Boolean, default=False)
   # 首尾帧链式衔接：True 时自动抽取上一镜最后一帧作为本镜首帧 (出口帧=下段入口帧)
   chain_from_prev: Mapped[bool] = mapped_column(Boolean, default=False)

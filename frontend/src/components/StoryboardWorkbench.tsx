@@ -26,6 +26,15 @@ export const StoryboardWorkbench: React.FC = () => {
   const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string>('');
   const [shots, setShots] = useState<Shot[]>([]);
+  const [motionLibrary, setMotionLibrary] = useState<
+    { name: string; filename: string; path: string }[]
+  >([]);
+  const [sfxLibrary, setSfxLibrary] = useState<
+    { name: string; filename: string; path: string }[]
+  >([]);
+  const [presetDefaultSfx, setPresetDefaultSfx] = useState<
+    Record<string, string>
+  >({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const toonflowInputRef = useRef<HTMLInputElement>(null);
@@ -34,14 +43,17 @@ export const StoryboardWorkbench: React.FC = () => {
   const [newProjectTitle, setNewProjectTitle] = useState('');
   const [enableWatermark, setEnableWatermark] = useState(true);
 
-  // 新建选角换装表单
+  // 新建选角换装表单（支持同角色多年龄段换演员与多套服装造型）
   const [castActorId, setCastActorId] = useState('');
   const [castRoleName, setCastRoleName] = useState('');
+  const [castAgeStage, setCastAgeStage] = useState('默认');
+  const [castOutfitName, setCastOutfitName] = useState('常服');
   const [castOutfitPrompt, setCastOutfitPrompt] = useState('');
 
   // 新建分镜表单
   const [shotCastId, setShotCastId] = useState('');
   const [shotEngine, setShotEngine] = useState<RenderEngine>('BLENDER_EEVEE');
+  const [shotVfxPreset, setShotVfxPreset] = useState<Shot['vfx_preset']>('NONE');
   const [shotGolden3s, setShotGolden3s] = useState(false);
   const [shotDuration, setShotDuration] = useState(2.5);
   const [shotDialogue, setShotDialogue] = useState('');
@@ -54,12 +66,21 @@ export const StoryboardWorkbench: React.FC = () => {
 
   const bootstrap = async () => {
     try {
-      const [actorList, projList] = await Promise.all([
+      const [actorList, projList, assetLib] = await Promise.all([
         api.listActors(),
         api.listProjects(),
+        api.getCombatAssetLibrary().catch(() => ({
+          motions: [],
+          sfx: [],
+          preset_default_sfx: {},
+          preset_default_bvh: {},
+        })),
       ]);
       setActors(actorList);
       setProjects(projList);
+      setMotionLibrary(assetLib.motions || []);
+      setSfxLibrary(assetLib.sfx || []);
+      setPresetDefaultSfx(assetLib.preset_default_sfx || {});
       if (projList.length > 0 && !selectedProjectId) {
         setSelectedProjectId(projList[0].id);
       }
@@ -136,13 +157,16 @@ export const StoryboardWorkbench: React.FC = () => {
       const bound = await api.bindCast(selectedProjectId, {
         actor_id: castActorId,
         role_name: castRoleName.trim(),
+        age_stage: castAgeStage.trim() || '默认',
+        outfit_name: castOutfitName.trim() || '常服',
         outfit_override_prompt: castOutfitPrompt.trim(),
         is_lead: casts.length === 0,
       });
       setCasts((prev) => [...prev, bound]);
-      setCastRoleName('');
       setCastOutfitPrompt('');
-      setNotice(`已成功为本剧指派角色「${bound.role_name}」（复用演员：${bound.actor?.stage_name}）`);
+      setNotice(
+        `已绑定角色「${bound.role_name}」[${bound.age_stage || '默认'}·${bound.outfit_name || '常服'}] ← 演员 ${bound.actor?.stage_name}`,
+      );
     } catch (e) {
       setError((e as Error).message);
     }
@@ -156,6 +180,7 @@ export const StoryboardWorkbench: React.FC = () => {
         sequence_order: shots.length + 1,
         cast_id: shotCastId || null,
         render_engine: shotGolden3s ? 'COMFYUI_WAN_I2V' : shotEngine,
+        vfx_preset: shotVfxPreset || 'NONE',
         is_golden_3s: shotGolden3s,
         max_duration_sec: shotDuration,
         dialogue_text: shotDialogue,
@@ -289,6 +314,22 @@ export const StoryboardWorkbench: React.FC = () => {
               />
             </div>
             <div className="field">
+              <label>阶段 / 形态（年龄·变身·孕期，可绑不同演员）</label>
+              <input
+                value={castAgeStage}
+                onChange={(e) => setCastAgeStage(e.target.value)}
+                placeholder="如：少年 / 青年 / 九尾妖化 / 孕晚期"
+              />
+            </div>
+            <div className="field">
+              <label>服装造型名（同角色可建多套造型）</label>
+              <input
+                value={castOutfitName}
+                onChange={(e) => setCastOutfitName(e.target.value)}
+                placeholder="如：常服 / 宗门白袍 / 战损玄甲"
+              />
+            </div>
+            <div className="field">
               <label>局部服装 / 发型覆写提示词</label>
               <input
                 value={castOutfitPrompt}
@@ -306,7 +347,7 @@ export const StoryboardWorkbench: React.FC = () => {
           <div className="row" style={{ marginTop: 12 }}>
             {casts.map((c) => (
               <span key={c.id} className="badge primary">
-                角色「{c.role_name}」← 演员 {c.actor?.stage_name}
+                角色「{c.role_name}」[{c.age_stage || '默认'}·{c.outfit_name || '常服'}] ← 演员 {c.actor?.stage_name}
                 {c.outfit_override_prompt ? ' (已换装)' : ''}
               </span>
             ))}
@@ -510,7 +551,7 @@ export const StoryboardWorkbench: React.FC = () => {
                 <option value="">-- 无特定角色 / 空镜 --</option>
                 {casts.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.role_name}（{c.actor?.stage_name}）
+                    {c.role_name}[{c.age_stage || '默认'}·{c.outfit_name || '常服'}]（{c.actor?.stage_name}）
                   </option>
                 ))}
               </select>
@@ -553,6 +594,21 @@ export const StoryboardWorkbench: React.FC = () => {
                 onChange={(e) => setShotDialogue(e.target.value)}
                 placeholder="输入高爽感台词..."
               />
+            </div>
+            <div className="field">
+              <label>本地打斗 VFX 后期预设（零云端费用）</label>
+              <select
+                value={shotVfxPreset || 'NONE'}
+                onChange={(e) =>
+                  setShotVfxPreset(e.target.value as Shot['vfx_preset'])
+                }
+              >
+                <option value="NONE">无特效（文戏/常规）</option>
+                <option value="IMPACT_LIGHT">轻击命中（微屏震+闪光）</option>
+                <option value="IMPACT_HEAVY">重击破防（强屏震+高反差锐化）</option>
+                <option value="ULTIMATE_FLASH">大招爆发（黑白冲击帧+强屏震）</option>
+                <option value="SPEED_SLASH">高速斩击（极速锐化+刀光震屏）</option>
+              </select>
             </div>
             <div className="field">
               <label>画面与运镜动作描述</label>
@@ -614,7 +670,11 @@ export const StoryboardWorkbench: React.FC = () => {
                 </div>
 
                 <div className="muted">
-                  演员：{shot.cast ? `${shot.cast.role_name} (${shot.cast.actor?.stage_name})` : '未指派'} | 时长上限：{shot.max_duration_sec}s
+                  演员：
+                  {shot.cast
+                    ? `${shot.cast.role_name}[${shot.cast.age_stage || '默认'}·${shot.cast.outfit_name || '常服'}] (${shot.cast.actor?.stage_name})`
+                    : '未指派'}{' '}
+                  | 时长上限：{shot.max_duration_sec}s
                 </div>
                 <div style={{ fontSize: 13 }}>
                   「{shot.dialogue_text || '（无台词 / 动作镜头）'}」
@@ -636,6 +696,110 @@ export const StoryboardWorkbench: React.FC = () => {
                     <option value="COMFYUI_MINIMAX_H3">分支 B: MiniMax H3 INT8 (480P→超分)</option>
                     <option value="COMFYUI_LIVEPORTRAIT">分支 B: LivePortrait (口型微动)</option>
                   </select>
+                </div>
+
+                <div className="field">
+                  <label>本地打斗 VFX 后期预设</label>
+                  <select
+                    value={shot.vfx_preset || 'NONE'}
+                    onChange={async (e) => {
+                      const nextPreset = e.target.value as Shot['vfx_preset'];
+                      const autoSfx =
+                        !shot.sfx_path && nextPreset
+                          ? presetDefaultSfx[nextPreset] || ''
+                          : undefined;
+                      const updated = await api.updateShot(shot.id, {
+                        vfx_preset: nextPreset,
+                        ...(autoSfx ? { sfx_path: autoSfx } : {}),
+                      });
+                      setShots((prev) =>
+                        prev.map((s) => (s.id === shot.id ? updated : s)),
+                      );
+                    }}
+                  >
+                    <option value="NONE">无特效</option>
+                    <option value="IMPACT_LIGHT">轻击命中（微屏震+闪光）</option>
+                    <option value="IMPACT_HEAVY">重击破防（强屏震+高反差）</option>
+                    <option value="ULTIMATE_FLASH">大招爆发（黑白冲击帧+强屏震）</option>
+                    <option value="SPEED_SLASH">高速斩击（锐化+刀光震屏）</option>
+                  </select>
+                </div>
+
+                <div className="row" style={{ gap: 8, marginTop: 6 }}>
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>3D 动作 (.bvh)</label>
+                    <select
+                      value={shot.bvh_motion_path || ''}
+                      onChange={async (e) => {
+                        const updated = await api.updateShot(shot.id, {
+                          bvh_motion_path: e.target.value,
+                        });
+                        setShots((prev) =>
+                          prev.map((s) => (s.id === shot.id ? updated : s)),
+                        );
+                      }}
+                    >
+                      <option value="">-- 默认/无动作 --</option>
+                      {motionLibrary.map((m) => (
+                        <option key={m.path} value={m.path}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>卡点音效 (SFX)</label>
+                    <select
+                      value={shot.sfx_path || ''}
+                      onChange={async (e) => {
+                        const updated = await api.updateShot(shot.id, {
+                          sfx_path: e.target.value,
+                        });
+                        setShots((prev) =>
+                          prev.map((s) => (s.id === shot.id ? updated : s)),
+                        );
+                      }}
+                    >
+                      <option value="">-- 无/按特效自动 --</option>
+                      {sfxLibrary.map((s) => (
+                        <option key={s.path} value={s.path}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="row" style={{ marginTop: 6 }}>
+                  <button
+                    className="btn"
+                    style={{ fontSize: 12 }}
+                    onClick={async () => {
+                      try {
+                        setError('');
+                        setNotice(`正在用 Blender 渲染镜头 #${shot.sequence_order} 的 3D 剑气/冲击波首帧...`);
+                        const res = await api.generateShotVfxKeyframe(shot.id);
+                        setShots((prev) =>
+                          prev.map((s) =>
+                            s.id === shot.id
+                              ? {
+                                  ...s,
+                                  keyframe_image_path: res.keyframe_image_path,
+                                  bvh_motion_path: res.bvh_motion_path,
+                                  sfx_path: res.sfx_path,
+                                  vfx_preset: res.vfx_preset as Shot['vfx_preset'],
+                                }
+                              : s,
+                          ),
+                        );
+                        setNotice(`镜头 #${shot.sequence_order} 3D 剑气/冲击波首帧已锁定，可直接提交 MiniMax-H3 FL2VA 图生视频！`);
+                      } catch (err) {
+                        setError((err as Error).message);
+                      }
+                    }}
+                  >
+                    ⚔️ 生成 3D 剑气/冲击波首帧
+                  </button>
                 </div>
 
                 {shot.keyframe_image_path && (
