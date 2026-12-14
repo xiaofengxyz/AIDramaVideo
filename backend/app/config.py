@@ -42,10 +42,13 @@ class Settings(BaseSettings):
   ffmpeg_executable: str = "ffmpeg"
   ffprobe_executable: str = "ffprobe"
 
-  # ComfyUI 本地服务配置（防 SSRF：仅允许白名单主机）
+  # ComfyUI 服务配置（防 SSRF：仅允许白名单主机）
   comfyui_base_url: str = "http://127.0.0.1:8188"
   allowed_service_hosts: List[str] = ["127.0.0.1", "localhost"]
   comfyui_timeout_sec: float = 900.0
+  # 纯远程算力模式：开启后跳过本机 127.0.0.1:8188 兜底节点的创建、探测与回退，
+  # 并且远程 ComfyUI 渲染节点跳过无效的本地路径超分请求，直接走本机 FFmpeg 升格。
+  remote_only_mode: bool = False
 
   # 商业成片硬性规格（红果短剧竖屏标准）
   target_width: int = 1080

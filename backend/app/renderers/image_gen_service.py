@@ -26,9 +26,11 @@ logger = logging.getLogger(__name__)
 
 
 class ImageGenService:
-  """通用双通道图像生成适配器（本地 ComfyUI + OmniRoute）。"""
+  """通用双通道图像生成适配器（远程/多节点 ComfyUI 节点池 + OmniRoute）。"""
 
   def __init__(self, client: Optional[ComfyUIClient] = None) -> None:
+    # 若显式传入 client（如单测或指定节点），直接使用；否则按需通过 cluster_pool 动态调度。
+    self._injected_client = client
     self.client = client or ComfyUIClient()
 
   @property
@@ -74,15 +76,15 @@ class ImageGenService:
     )
     return self.get_config(mask_key=True)
 
-  async def _detect_first_checkpoint(self) -> Optional[str]:
-    """查询 ComfyUI 已安装的第一个可用生图 Checkpoint 名称。"""
+  async def _detect_first_checkpoint(
+      self, client: Optional[ComfyUIClient] = None
+  ) -> Optional[str]:
+    """查询指定 ComfyUI 节点已安装的第一个可用生图 Checkpoint 名称。"""
+    target_client = client or self.client
     try:
-      async with httpx.AsyncClient(
-          timeout=10.0, trust_env=False
-      ) as http_client:
+      async with target_client._client(10.0) as http_client:
         resp = await http_client.get(
-            f"{self.client.base_url}/object_info/CheckpointLoaderSimple",
-            headers=self.client._auth_headers(),
+            f"{target_client.base_url}/object_info/CheckpointLoaderSimple"
         )
         if resp.status_code != 200:
           return None
@@ -96,13 +98,19 @@ class ImageGenService:
         if isinstance(ckpts, list) and ckpts:
           return str(ckpts[0])
     except Exception as exc:
-      logger.warning("探测 ComfyUI 生图权重失败: %s", exc)
+      logger.warning(
+          "探测 ComfyUI (%s) 生图权重失败: %s", target_client.base_url, exc
+      )
     return None
 
   async def _download_first_image(
-      self, history_entry: Dict[str, Any], target_path: Path
+      self,
+      history_entry: Dict[str, Any],
+      target_path: Path,
+      client: Optional[ComfyUIClient] = None,
   ) -> Path:
     """从 ComfyUI history 中下载第一张生成的图片。"""
+    target_client = client or self.client
     outputs = history_entry.get("outputs", {})
     for node_output in outputs.values():
       images = node_output.get("images") or []
@@ -113,13 +121,10 @@ class ImageGenService:
             "subfolder": info.get("subfolder", ""),
             "type": info.get("type", "output"),
         }
-        async with httpx.AsyncClient(
-            timeout=60.0, trust_env=False
-        ) as http_client:
+        async with target_client._client(60.0) as http_client:
           resp = await http_client.get(
-              f"{self.client.base_url}/view",
+              f"{target_client.base_url}/view",
               params=params,
-              headers=self.client._auth_headers(),
           )
           resp.raise_for_status()
           target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +220,46 @@ class ImageGenService:
     )
     return positive, neg
 
+  async def _run_comfy_t2i_on_client(
+      self,
+      *,
+      client: ComfyUIClient,
+      ckpt: str,
+      positive: str,
+      negative: str,
+      output_rel_path: str,
+      kind: str,
+      seed: Optional[int],
+      node_label: str,
+  ) -> Dict[str, Any]:
+    """在指定的 ComfyUI 节点客户端上执行 9:16 文生图工作流并下载落盘。"""
+    wf_path = settings.workflow_dir / "portrait_t2i_universal.json"
+    wf = json.loads(wf_path.read_text(encoding="utf-8"))
+    wf["4"]["inputs"]["ckpt_name"] = ckpt
+    wf["6"]["inputs"]["text"] = positive
+    wf["7"]["inputs"]["text"] = negative
+    wf["3"]["inputs"]["seed"] = (
+        seed if seed is not None else random.randint(1, 2**31 - 1)
+    )
+    wf["9"]["inputs"]["filename_prefix"] = f"{kind}_{Path(output_rel_path).stem}"
+
+    await client.free_vram()
+    history = await client.queue_prompt_and_wait(wf)
+    target_abs = settings.data_dir / output_rel_path
+    await self._download_first_image(history, target_abs, client=client)
+    await client.free_vram()
+
+    return {
+        "status": "GENERATED",
+        "provider": "comfyui",
+        "node_name": node_label,
+        "image_path": output_rel_path,
+        "checkpoint": ckpt,
+        "positive_prompt": positive,
+        "negative_prompt": negative,
+        "message": f"已通过节点「{node_label}」使用权重 {ckpt} 生成高清 9:16 图像。",
+    }
+
   async def generate_image(
       self,
       *,
@@ -227,7 +272,7 @@ class ImageGenService:
       seed: Optional[int] = None,
       provider_override: Optional[str] = None,
   ) -> Dict[str, Any]:
-    """执行双通道图像生成（本地 ComfyUI 或 OmniRoute image-gen）。"""
+    """执行双通道图像生成（优先通过 cluster_pool 调度远程 ComfyUI，支持回退 OmniRoute）。"""
     positive, negative = self.build_prompt(
         subject_prompt=subject_prompt,
         genre=genre,
@@ -245,51 +290,95 @@ class ImageGenService:
           cfg=cfg,
       )
 
-    # 尝试本地 ComfyUI 8GB 生图权重
-    ckpt = checkpoint_name or await self._detect_first_checkpoint()
-    if not ckpt:
-      # auto 模式下若本地无生图权重但配置了 OmniRoute，则无缝自动走 OmniRoute
-      if selected_provider == "auto" and cfg.get("omniroute_base_url"):
-        return await self._generate_via_omniroute(
-            positive_prompt=positive,
+    # 场景 1：显式注入了客户端（如单测场景）
+    if self._injected_client is not None:
+      ckpt = checkpoint_name or await self._detect_first_checkpoint(
+          self._injected_client
+      )
+      if ckpt:
+        return await self._run_comfy_t2i_on_client(
+            client=self._injected_client,
+            ckpt=ckpt,
+            positive=positive,
+            negative=negative,
             output_rel_path=output_rel_path,
-            cfg=cfg,
+            kind=kind,
+            seed=seed,
+            node_label=self._injected_client.base_url,
         )
-      return {
-          "status": "NEEDS_CHECKPOINT",
-          "image_path": "",
-          "positive_prompt": positive,
-          "negative_prompt": negative,
-          "message": (
-              "本地 ComfyUI 暂未检测到生图 Checkpoint 权重，且未配置 OmniRoute 生图地址。"
-              "你可以在「本地账号 & 模型网关」中填写 OmniRoute 生图配置，或放入本地 SDXL/Flux 权重。"
-          ),
-      }
+    else:
+      # 场景 2：通过 cluster_pool 按优先级挑选在线 ComfyUI 节点（支持多台远程节点级联故障转移）
+      from app.queue.cluster_pool import cluster_pool
 
-    wf_path = settings.workflow_dir / "portrait_t2i_universal.json"
-    wf = json.loads(wf_path.read_text(encoding="utf-8"))
-    wf["4"]["inputs"]["ckpt_name"] = ckpt
-    wf["6"]["inputs"]["text"] = positive
-    wf["7"]["inputs"]["text"] = negative
-    wf["3"]["inputs"]["seed"] = (
-        seed if seed is not None else random.randint(1, 2**31 - 1)
-    )
-    wf["9"]["inputs"]["filename_prefix"] = f"{kind}_{Path(output_rel_path).stem}"
+      tried_node_ids: set[str] = set()
+      while True:
+        selected = await cluster_pool.pick_available_comfy_node(
+            exclude_node_ids=tried_node_ids, require_idle=True
+        )
+        if selected is None:
+          selected = await cluster_pool.pick_available_comfy_node(
+              exclude_node_ids=tried_node_ids, require_idle=False
+          )
+        if selected is None:
+          break
 
-    await self.client.free_vram()
-    history = await self.client.queue_prompt_and_wait(wf)
-    target_abs = settings.data_dir / output_rel_path
-    await self._download_first_image(history, target_abs)
-    await self.client.free_vram()
+        tried_node_ids.add(selected.id)
+        try:
+          node_client = ComfyUIClient(
+              base_url=selected.base_url, api_token=selected.api_token
+          )
+        except ValueError as url_exc:
+          cluster_pool.mark_node_degraded(selected.id, str(url_exc))
+          continue
 
+        ckpt = checkpoint_name or await self._detect_first_checkpoint(node_client)
+        if not ckpt:
+          logger.info(
+              "节点 [%s] (%s) 未检测到生图 Checkpoint，尝试下一节点...",
+              selected.name,
+              selected.base_url,
+          )
+          continue
+
+        async with cluster_pool.get_node_lock(selected.id):
+          try:
+            return await self._run_comfy_t2i_on_client(
+                client=node_client,
+                ckpt=ckpt,
+                positive=positive,
+                negative=negative,
+                output_rel_path=output_rel_path,
+                kind=kind,
+                seed=seed,
+                node_label=selected.name,
+            )
+          except Exception as run_exc:
+            logger.warning(
+                "节点 [%s] 文生图执行异常（%s），尝试下一节点...",
+                selected.name,
+                run_exc,
+            )
+            if not selected.is_local:
+              cluster_pool.mark_node_degraded(selected.id, str(run_exc))
+            continue
+
+    # auto 模式下若所有 ComfyUI 节点无生图权重或不可用，且配置了 OmniRoute，则无缝自动走 OmniRoute
+    if selected_provider == "auto" and cfg.get("omniroute_base_url"):
+      return await self._generate_via_omniroute(
+          positive_prompt=positive,
+          output_rel_path=output_rel_path,
+          cfg=cfg,
+      )
     return {
-        "status": "GENERATED",
-        "provider": "comfyui",
-        "image_path": output_rel_path,
-        "checkpoint": ckpt,
+        "status": "NEEDS_CHECKPOINT",
+        "image_path": "",
         "positive_prompt": positive,
         "negative_prompt": negative,
-        "message": f"已使用本地权重 {ckpt} 生成高清 9:16 图像。",
+        "message": (
+            "所有在线 ComfyUI 算力节点暂未检测到生图 Checkpoint 权重（或节点离线），"
+            "且未配置 OmniRoute 生图地址。请在远程节点放入 SDXL/Flux Checkpoint，"
+            "或在「本地账号 & 模型网关」中填写 OmniRoute 生图配置。"
+        ),
     }
 
 

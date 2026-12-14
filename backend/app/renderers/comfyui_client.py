@@ -61,13 +61,16 @@ class ComfyUIClient:
     self.api_token = (api_token or "").strip()
     self.client_id = f"drama_studio_{uuid.uuid4().hex[:8]}"
 
-  def _client(self, timeout: float) -> httpx.AsyncClient:
-    """创建绕过系统代理并附带可选 Bearer Token 的异步客户端。"""
-    headers = (
+  def _auth_headers(self) -> Dict[str, str]:
+    """构造远程 ComfyUI 网关所需的 Bearer Token 鉴权请求头。"""
+    return (
         {"Authorization": f"Bearer {self.api_token}"} if self.api_token else {}
     )
+
+  def _client(self, timeout: float) -> httpx.AsyncClient:
+    """创建绕过系统代理并附带可选 Bearer Token 的异步客户端。"""
     return httpx.AsyncClient(
-        timeout=timeout, trust_env=False, headers=headers
+        timeout=timeout, trust_env=False, headers=self._auth_headers()
     )
 
   async def check_health(self, timeout_sec: float = 3.5) -> Dict[str, Any]:
@@ -140,7 +143,8 @@ class ComfyUIClient:
         prompt_id = str(resp.json()["prompt_id"])
 
     elapsed = 0.0
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    # 轮询历史记录必须同样使用 self._client()，确保携带 Bearer Token 且绕过系统代理。
+    async with self._client(30.0) as client:
       while elapsed < settings.comfyui_timeout_sec:
         hist_resp = await client.get(f"{self.base_url}/history/{prompt_id}")
         if hist_resp.status_code == 200:

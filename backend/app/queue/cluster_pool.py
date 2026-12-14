@@ -57,7 +57,9 @@ class GPUClusterPool:
     self._cooldown_until: Dict[str, float] = {}
 
   def ensure_local_node(self) -> None:
-    """确保数据库中始终存在本机 RTX 4060 8GB 兜底节点。"""
+    """确保数据库中存在本机兜底节点（纯远程模式下跳过创建）。"""
+    if settings.remote_only_mode:
+      return
     with SessionLocal() as db:
       existing = db.execute(
           select(GPUWorkerNode).where(GPUWorkerNode.is_local.is_(True))
@@ -97,15 +99,12 @@ class GPUClusterPool:
     """并行探测所有已注册节点的在线状态与实时空闲显存。"""
     self.ensure_local_node()
     with SessionLocal() as db:
-      nodes = list(
-          db.execute(
-              select(GPUWorkerNode).order_by(
-                  GPUWorkerNode.priority.asc(), GPUWorkerNode.created_at.asc()
-              )
-          )
-          .scalars()
-          .all()
+      stmt = select(GPUWorkerNode).order_by(
+          GPUWorkerNode.priority.asc(), GPUWorkerNode.created_at.asc()
       )
+      if settings.remote_only_mode:
+        stmt = stmt.where(GPUWorkerNode.is_local.is_(False))
+      nodes = list(db.execute(stmt).scalars().all())
       snapshots = [
           (n.id, n.name, n.base_url, n.api_token, n.enabled, n.is_local, n.priority, n.gpu_tier)
           for n in nodes
@@ -175,11 +174,13 @@ class GPUClusterPool:
     now_mono = time.monotonic()
 
     with SessionLocal() as db:
+      stmt = select(GPUWorkerNode).where(GPUWorkerNode.enabled.is_(True))
+      if settings.remote_only_mode:
+        # 纯远程模式严格过滤本机兜底节点，杜绝向 127.0.0.1:8188 回退。
+        stmt = stmt.where(GPUWorkerNode.is_local.is_(False))
       candidates = list(
           db.execute(
-              select(GPUWorkerNode)
-              .where(GPUWorkerNode.enabled.is_(True))
-              .order_by(
+              stmt.order_by(
                   GPUWorkerNode.is_local.asc(),  # 远程节点永远排在本机节点之前
                   GPUWorkerNode.priority.asc(),
                   GPUWorkerNode.created_at.asc(),
@@ -245,10 +246,40 @@ class GPUClusterPool:
     """返回当前已启用的 GPU 节点总数，用于控制最大并行派发协程数。"""
     self.ensure_local_node()
     with SessionLocal() as db:
-      rows = db.execute(
-          select(GPUWorkerNode.id).where(GPUWorkerNode.enabled.is_(True))
-      ).all()
+      stmt = select(GPUWorkerNode.id).where(GPUWorkerNode.enabled.is_(True))
+      if settings.remote_only_mode:
+        stmt = stmt.where(GPUWorkerNode.is_local.is_(False))
+      rows = db.execute(stmt).all()
       return max(1, len(rows))
+
+  async def free_all_vram(self) -> List[Dict[str, object]]:
+    """向所有已启用的在线 ComfyUI 节点并行发送 `/free` 释放显存。"""
+    self.ensure_local_node()
+    with SessionLocal() as db:
+      stmt = select(GPUWorkerNode).where(GPUWorkerNode.enabled.is_(True))
+      if settings.remote_only_mode:
+        stmt = stmt.where(GPUWorkerNode.is_local.is_(False))
+      snapshots = [
+          (n.id, n.name, n.base_url, n.api_token)
+          for n in db.execute(stmt).scalars().all()
+      ]
+
+    async def _free_one(item):
+      nid, name, base_url, token = item
+      try:
+        client = ComfyUIClient(base_url=base_url, api_token=token)
+        freed = await client.free_vram()
+        return {"id": nid, "name": name, "base_url": base_url, "freed": freed}
+      except Exception as exc:
+        return {
+            "id": nid,
+            "name": name,
+            "base_url": base_url,
+            "freed": False,
+            "error": str(exc),
+        }
+
+    return list(await asyncio.gather(*(_free_one(s) for s in snapshots)))
 
 
 cluster_pool = GPUClusterPool()

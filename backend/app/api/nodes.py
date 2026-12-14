@@ -69,10 +69,14 @@ class GPUWorkerNodeOut(BaseModel):
 
 @router.get("", response_model=List[GPUWorkerNodeOut], summary="查询所有算力节点")
 def list_nodes(db: Session = Depends(get_db)) -> List[GPUWorkerNode]:
+  from app.config import settings
+
   cluster_pool.ensure_local_node()
   stmt = select(GPUWorkerNode).order_by(
       GPUWorkerNode.priority.asc(), GPUWorkerNode.created_at.asc()
   )
+  if settings.remote_only_mode:
+    stmt = stmt.where(GPUWorkerNode.is_local.is_(False))
   return list(db.execute(stmt).scalars().all())
 
 

@@ -80,14 +80,35 @@ def retry_task(task_id: str, db: Session = Depends(get_db)) -> RenderTask:
 
 @router.post("/vram/free", summary="手动触发 ComfyUI 显存清理")
 async def manual_free_vram() -> dict:
-  """显式调用 ComfyUI `/free` 接口，卸载显存模型缓存。"""
-  client = ComfyUIClient()
-  ok = await client.free_vram()
-  return {"freed": ok}
+  """向当前启用的所有 ComfyUI 节点发送 `/free` 卸载显存模型缓存。"""
+  from app.queue.cluster_pool import cluster_pool
+
+  results = await cluster_pool.free_all_vram()
+  return {
+      "freed": any(bool(item.get("freed")) for item in results),
+      "nodes": results,
+  }
 
 
-@router.get("/comfyui/health", summary="检查本地 ComfyUI-aki 在线状态与 RTX 4060 显存水位")
+@router.get("/comfyui/health", summary="检查 ComfyUI 算力集群在线状态与显存水位")
 async def check_comfyui_health() -> dict:
-  """探测本地 ComfyUI 服务健康度及实时剩余显存。"""
+  """探测远程/本地 ComfyUI 服务健康度及实时剩余显存（纯远程模式下不探测本机 8188）。"""
+  from app.config import settings
+  from app.queue.cluster_pool import cluster_pool
+
+  if settings.remote_only_mode:
+    nodes = await cluster_pool.refresh_all_health()
+    online_nodes = [n for n in nodes if n.get("online")]
+    primary = online_nodes[0] if online_nodes else (nodes[0] if nodes else None)
+    return {
+        "online": bool(online_nodes),
+        "remote_only_mode": True,
+        "base_url": primary.get("base_url", "") if primary else "",
+        "gpu_name": primary.get("gpu_name", "") if primary else "",
+        "vram_free_mb": primary.get("vram_free_mb", 0.0) if primary else 0.0,
+        "online_count": len(online_nodes),
+        "total_count": len(nodes),
+        "nodes": nodes,
+    }
   client = ComfyUIClient()
   return await client.check_health()

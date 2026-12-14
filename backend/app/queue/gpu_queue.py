@@ -207,20 +207,28 @@ class SingleWorkerGPUQueue:
           },
       )
 
-  async def _free_vram_guard(self, reason: str) -> None:
-    """VRAM Guard：调用 ComfyUI `/free` 接口释放 8GB 显存与卸载模型缓存。"""
+  async def _free_vram_guard(
+      self, reason: str, client: Optional[Any] = None
+  ) -> None:
+    """VRAM Guard：调用目标 ComfyUI `/free` 接口释放显存与卸载模型缓存。
+
+    纯远程模式下若未指定目标节点客户端，则跳过本机 127.0.0.1:8188 的无效清理，
+    由实际选中远程节点后在节点锁内定向执行 `/free`。
+    """
     if not settings.vram_free_before_task:
+      return
+    if client is None and settings.remote_only_mode:
       return
     from app.renderers.comfyui_client import ComfyUIClient
 
-    client = ComfyUIClient()
-    freed = await client.free_vram()
+    target_client = client or ComfyUIClient()
+    freed = await target_client.free_vram()
     await event_bus.publish(
         "vram_guard",
         {
             "reason": reason,
             "freed": freed,
-            "target": settings.comfyui_base_url,
+            "target": target_client.base_url,
         },
     )
 
@@ -414,7 +422,13 @@ class SingleWorkerGPUQueue:
           comfy_client = ComfyUIClient(
               base_url=selected.base_url, api_token=selected.api_token
           )
-          adapter = ComfyUIVideoAdapter(client=comfy_client)
+          await self._free_vram_guard(
+              reason=f"before_remote_render:{selected.name}",
+              client=comfy_client,
+          )
+          adapter = ComfyUIVideoAdapter(
+              client=comfy_client, is_remote=not selected.is_local
+          )
           try:
             if selected.is_local:
               # 本机 Blender 与 ComfyUI 共用 GPU，必须跨引擎共用显卡互斥锁。

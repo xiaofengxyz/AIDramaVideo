@@ -89,3 +89,89 @@ def test_shutdown_waits_for_dispatched_jobs() -> None:
     assert job.done() and not queue._active_jobs
 
   asyncio.run(exercise_shutdown())
+
+
+def test_remote_only_mode_skips_local_node_and_routes_image_gen(
+    monkeypatch, queue_without_renderer
+) -> None:
+  """纯远程模式下不创建/不回退本机兜底节点，且 ImageGenService 通过 cluster_pool 调度远程节点。"""
+  from app.queue.cluster_pool import cluster_pool
+  from app.renderers.comfyui_client import ComfyUIClient
+  from app.renderers.image_gen_service import ImageGenService
+
+  monkeypatch.setattr(settings, "remote_only_mode", True)
+  monkeypatch.setattr(
+      settings,
+      "allowed_service_hosts",
+      ["127.0.0.1", "localhost", "39.106.124.12"],
+  )
+  monkeypatch.setattr(
+      ComfyUIClient,
+      "check_health",
+      AsyncMock(return_value={"online": True, "vram_free_mb": 6000.0}),
+  )
+
+  with TestClient(app) as client:
+    # 未注册远程节点时，列表应为空（不自动生成本机兜底节点）
+    assert client.get("/api/nodes").json() == []
+    assert asyncio.run(cluster_pool.pick_available_comfy_node()) is None
+
+    # 注册一台远程 HTTPS ComfyUI 节点（携带 api_token）
+    resp = client.post(
+        "/api/nodes",
+        json={
+            "name": "远程测试节点PC1",
+            "base_url": "https://39.106.124.12:38432",
+            "api_token": "secret-test-token",
+            "priority": 10,
+        },
+    )
+    assert resp.status_code == 201
+
+    picked = asyncio.run(cluster_pool.pick_available_comfy_node())
+    assert picked is not None
+    assert not picked.is_local
+    assert picked.base_url == "https://39.106.124.12:38432"
+
+    # 验证 ComfyUIClient._auth_headers() 可正常生成 Bearer 鉴权头
+    probe_client = ComfyUIClient(
+        base_url=picked.base_url, api_token=picked.api_token
+    )
+    assert probe_client._auth_headers() == {
+        "Authorization": "Bearer secret-test-token"
+    }
+
+    # 验证 ImageGenService 通过 cluster_pool 选中远程节点完成文生图
+    svc = ImageGenService()
+    monkeypatch.setattr(
+        svc, "_detect_first_checkpoint", AsyncMock(return_value="sdxl_turbo.safetensors")
+    )
+    monkeypatch.setattr(ComfyUIClient, "free_vram", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        ComfyUIClient,
+        "queue_prompt_and_wait",
+        AsyncMock(return_value={"outputs": {"9": {"images": [{"filename": "out.png"}]}}}),
+    )
+
+    async def fake_download(history_entry, target_path, client=None):
+      assert client is not None
+      assert client.base_url == "https://39.106.124.12:38432"
+      assert client._auth_headers() == {
+          "Authorization": "Bearer secret-test-token"
+      }
+      target_path.parent.mkdir(parents=True, exist_ok=True)
+      target_path.write_bytes(b"fake-png-bytes")
+      return target_path
+
+    monkeypatch.setattr(svc, "_download_first_image", fake_download)
+    result = asyncio.run(
+        svc.generate_image(
+            subject_prompt="古风青衣剑客",
+            output_rel_path="assets/actors/test_remote_t2i.png",
+            provider_override="comfyui",
+        )
+    )
+    assert result["status"] == "GENERATED"
+    assert result["provider"] == "comfyui"
+    assert result["node_name"] == "远程测试节点PC1"
+    assert (settings.data_dir / result["image_path"]).exists()

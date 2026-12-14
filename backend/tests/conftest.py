@@ -20,6 +20,7 @@ def pytest_configure(config: pytest.Config) -> None:
   env.setenv("DRAMA_COMFYUI_BASE_URL", "http://127.0.0.1:8188")
   env.setenv("DRAMA_ALLOWED_SERVICE_HOSTS", '["localhost", "127.0.0.1"]')
   env.setenv("DRAMA_STRICT_LICENSE_GUARD", "false")
+  env.setenv("DRAMA_REMOTE_ONLY_MODE", "false")
   env.syspath_prepend(str(Path(__file__).resolve().parents[1]))
 
   def cleanup() -> None:

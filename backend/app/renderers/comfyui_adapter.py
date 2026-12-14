@@ -30,8 +30,13 @@ logger = logging.getLogger(__name__)
 class ComfyUIVideoAdapter(VideoRenderAdapter):
   """ComfyUI 480P 图生视频 + 自动 1080P 超分补帧适配器（分支 B）。"""
 
-  def __init__(self, client: Optional[ComfyUIClient] = None) -> None:
+  def __init__(
+      self, client: Optional[ComfyUIClient] = None, *, is_remote: bool = False
+  ) -> None:
     self.client = client or ComfyUIClient()
+    # 标记是否为异地远程节点：远程节点无法访问本机下载后的 480P 绝对路径，
+    # 阶段 2 将直接在本机使用 FFmpeg Lanczos+CAS 保留原声升格。
+    self.is_remote = is_remote
 
   @staticmethod
   def _load_workflow(filename: str) -> Dict[str, Any]:
@@ -221,27 +226,39 @@ class ComfyUIVideoAdapter(VideoRenderAdapter):
       )
     await self.client.free_vram()
 
-    # 4. 执行阶段 2：优先尝试 ComfyUI AI 超分补帧；若未安装超分权重则无缝降级 FFmpeg Lanczos+CAS 保留原声升格
+    # 4. 执行阶段 2：本机节点优先尝试 ComfyUI AI 超分补帧；
+    #    远程节点因无法读取本机 480P 路径（且云端 Nginx 仅放行图片/遮罩上传），
+    #    直接走本机 FFmpeg Lanczos+CAS 保留原声升格至 1080x1920 30fps，避免无效远程报错。
     upscale_prefix = f"shot_{ctx.sequence_order:03d}_rev{ctx.revision}_1080p"
     final_1080p_path = out_dir / f"{upscale_prefix}.mp4"
-    try:
-      if progress_callback:
+    use_ffmpeg_upscale = self.is_remote
+    if not use_ffmpeg_upscale:
+      try:
+        if progress_callback:
+          await progress_callback(
+              68,
+              "分支 B（阶段 2/2）：正在执行 Real-ESRGAN 分块超分 + RIFE 补帧 (1080x1920 30fps)...",
+          )
+        upscale_workflow = self.build_upscale_workflow(
+            raw_480p_video_path=str(raw_480p_path.resolve()),
+            output_prefix=upscale_prefix,
+        )
+        upscale_history = await self.client.queue_prompt_and_wait(upscale_workflow)
+        await self.client.download_first_video(upscale_history, final_1080p_path)
+        await self.client.free_vram()
+      except Exception as up_exc:
+        logger.warning(
+            "ComfyUI 超分节点跳过（%s），自动使用 FFmpeg Lanczos+CAS 保留原声升格至 1080x1920 30fps。",
+            up_exc,
+        )
+        use_ffmpeg_upscale = True
+
+    if use_ffmpeg_upscale:
+      if progress_callback and self.is_remote:
         await progress_callback(
             68,
-            "分支 B（阶段 2/2）：正在执行 Real-ESRGAN 分块超分 + RIFE 补帧 (1080x1920 30fps)...",
+            "分支 B（阶段 2/2）：远程模式启用本机 FFmpeg Lanczos+CAS 升格至 1080x1920 30fps...",
         )
-      upscale_workflow = self.build_upscale_workflow(
-          raw_480p_video_path=str(raw_480p_path.resolve()),
-          output_prefix=upscale_prefix,
-      )
-      upscale_history = await self.client.queue_prompt_and_wait(upscale_workflow)
-      await self.client.download_first_video(upscale_history, final_1080p_path)
-      await self.client.free_vram()
-    except Exception as up_exc:
-      logger.warning(
-          "ComfyUI 超分节点跳过（%s），自动使用 FFmpeg Lanczos+CAS 保留原声升格至 1080x1920 30fps。",
-          up_exc,
-      )
       import asyncio
       import subprocess
 
