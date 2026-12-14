@@ -147,17 +147,23 @@ def validate_service_url(url: str) -> str:
     raise ValueError("服务基址不能包含凭据、查询参数、片段或编码主机名")
   if parsed.port == 0:  # 读取 port 同时校验端口的格式和范围。
     raise ValueError("服务 URL 的端口不能为 0")
+  trusted_hosts = {name.strip().lower() for name in settings.allowed_service_hosts}
   try:
     ip_obj = ip_address(host)
   except ValueError:
     # 域名以运维配置为信任边界，仅允许精确匹配，避免接受任意 HTTPS 目标。
-    trusted_hosts = {name.strip().lower() for name in settings.allowed_service_hosts}
-    if host in trusted_hosts and (parsed.scheme == "https" or host == "localhost"):
+    if host.lower() in trusted_hosts and (parsed.scheme == "https" or host.lower() == "localhost"):
       return value
     raise ValueError("请使用已配置 DRAMA_ALLOWED_SERVICE_HOSTS 的 HTTPS 域名或内网 IP")
+  # 严格拦截链路本地（含云元数据 169.254.169.254）及未指定地址，防止 SSRF 攻击。
+  if ip_obj.is_link_local or ip_obj.is_unspecified:
+    raise ValueError("禁止访问链路本地或云元数据保留 IP 地址")
   if ip_obj.is_loopback or any(ip_obj in network for network in SERVICE_NETWORKS):
     return value
-  raise ValueError("服务 IP 必须属于回环、私网或 Tailscale 网段")
+  # 公网 IP 仅允许通过管理员白名单且强制使用 HTTPS 加密协议访问。
+  if host.lower() in trusted_hosts and parsed.scheme == "https":
+    return value
+  raise ValueError("服务 IP 必须属于回环、私网、Tailscale 网段，或已配置白名单的 HTTPS 公网 IP")
 
 
 def get_license_risk_warning(license_type: str) -> str:

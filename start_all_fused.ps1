@@ -10,7 +10,7 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackendDir = Join-Path $Root "backend"
 $FrontendDir = Join-Path $Root "frontend"
 $ToonflowDir = Join-Path $Root "third_party\Toonflow-app"
-$ComfyRoot = "D:\ComfyUI-aki-v3.2\ComfyUI-aki-v3.2"
+$ComfyRoot = "D:\workplace\ComfyUI-aki-v3.2"
 $ComfyPython = Join-Path $ComfyRoot "python\python.exe"
 $ComfyMain = Join-Path $ComfyRoot "ComfyUI\main.py"
 

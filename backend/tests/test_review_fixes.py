@@ -62,6 +62,17 @@ def test_https_node_policy_after_configuration_change(monkeypatch, queue_without
     assert asyncio.run(cluster_pool.pick_available_comfy_node()).is_local
 
 
+def test_whitelisted_public_https_ip_policy(monkeypatch) -> None:
+  """验证白名单公网 HTTPS IP 允许放行，但明文 HTTP 与云元数据 IP 仍被严格拦截。"""
+  monkeypatch.setattr(settings, "allowed_service_hosts", ["127.0.0.1", "localhost", "39.106.124.12"])
+  assert security.validate_service_url("https://39.106.124.12:38432/") == "https://39.106.124.12:38432"
+  with pytest.raises(ValueError):
+    security.validate_service_url("http://39.106.124.12:38432")
+  monkeypatch.setattr(settings, "allowed_service_hosts", ["169.254.169.254"])
+  with pytest.raises(ValueError):
+    security.validate_service_url("https://169.254.169.254/latest/meta-data")
+
+
 def test_shutdown_waits_for_dispatched_jobs() -> None:
   """关闭调度器应等到已派发任务结束，再清空活跃任务集合。"""
   async def exercise_shutdown() -> None:
